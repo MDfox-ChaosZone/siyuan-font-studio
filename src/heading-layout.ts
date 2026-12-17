@@ -50,12 +50,12 @@ export class HeadingLayout {
                 const number = rule.style.getPropertyValue("--b3-protyle-heading-number");
                 if (!offset || !number || number === '""') continue;
                 const heading = root.querySelector<HTMLElement>(rule.selectorText);
-                if (!heading) continue;
+                if (!heading?.firstElementChild) continue;
                 const measure = document.createElement("span");
                 measure.className = "protyle-heading-number__measure";
                 measure.setAttribute("aria-hidden", "true");
                 // The pseudo-element resolves CSS string escaping for every numbering format.
-                const content = getComputedStyle(heading.firstElementChild!, "::before").content;
+                const content = getComputedStyle(heading.firstElementChild, "::before").content;
                 try { measure.textContent = JSON.parse(content); } catch { continue; }
                 heading.appendChild(measure);
                 pending.push({rule, measure, offset});

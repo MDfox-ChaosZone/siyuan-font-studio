@@ -168,6 +168,24 @@ describe("on-demand font loading", () => {
         expect(registered.size).toBe(1);
     });
 
+    it("releases preview URLs without removing selected, emoji or companion faces", async () => {
+        const state = parseState(null);
+        const main = font("main"), other = font("other");
+        state.fonts = [main, other];
+        state.targets.ui.fonts = [{kind: "imported", id: main.id}];
+        state.targets.emoji.fonts = [{kind: "imported", id: other.id}];
+        await Promise.all([loader.ensure(main), loader.ensure(other), loader.ensure(other, true), loader.ensureCompanions(main, [other])]);
+        const url = loader.urls.get(other.id)!;
+        loader.releasePreviews(state);
+        expect(loader.faces.has(main.id)).toBe(true);
+        expect(loader.emojiFaces.has(other.id)).toBe(true);
+        expect(loader.faces.has(other.id)).toBe(false);
+        expect(loader.urls.has(other.id)).toBe(false);
+        await expect(fetch(url)).rejects.toThrow();
+        expect(registered.size).toBe(3);
+        expect(await loader.ensure(other)).toBe(true);
+    });
+
     it("retries failed fonts after a sync clears failures", async () => {
         vi.mocked(readFontFile).mockRejectedValueOnce(new Error("missing"));
         const synced = font("synced");
@@ -178,4 +196,16 @@ describe("on-demand font loading", () => {
         expect(await loader.ensure(synced)).toBe(true);
         expect(loader.statuses.get("synced")?.loaded).toBe(true);
     });
+});
+
+it("loads and retains the static sibling used only by an inherited heading", () => {
+    const state = parseState(null);
+    state.fonts = [font("regular"), {...font("medium"), fontName: "regular", fontWeight: 500}];
+    state.targets.content.fonts = [{kind: "imported", id: "regular", weight: 400}];
+    state.targets.h4.defaultFontWeight = 500;
+    expect(selectedFontRequests(state)).toEqual([
+        {id: "regular", emoji: false}, {id: "medium", emoji: false},
+    ]);
+    delete state.targets.h4.defaultFontWeight;
+    expect(selectedFontRequests(state)).toEqual([{id: "regular", emoji: false}]);
 });

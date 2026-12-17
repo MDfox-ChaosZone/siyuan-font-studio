@@ -1,4 +1,4 @@
-import {DEFAULT_STATE, FontChoice, FontPreset, FontTarget, ImportedFont, PluginState, TARGETS, TargetSettings} from "./types";
+import {DEFAULT_STATE, FontChoice, FontPreset, FontTarget, ImportedFont, PluginState, isHeading, TARGETS, TargetSettings} from "./types";
 
 const cloneDefault = (): PluginState => JSON.parse(JSON.stringify(DEFAULT_STATE)) as PluginState;
 export const cloneTargets = (targets: Record<FontTarget, TargetSettings>): Record<FontTarget, TargetSettings> =>
@@ -44,24 +44,32 @@ export function parseState(value: unknown): PluginState {
     return sanitizeAssignments(fallback);
 }
 
+function defaultWeightSetting(value: unknown): {defaultFontWeight?: number} {
+    return typeof value === "number" && Number.isFinite(value)
+        ? {defaultFontWeight: Math.min(1000, Math.max(1, Math.round(value)))} : {};
+}
+
 function parseTargetSettings(value: unknown, target: FontTarget): TargetSettings {
-    const candidate = value && typeof value === "object" ? value as {fonts?: unknown; size?: unknown; decoupled?: unknown; secondary?: unknown} : {};
+    const candidate = value && typeof value === "object" ? value as {fonts?: unknown; defaultFontWeight?: unknown; useThemeWeight?: unknown; size?: unknown; decoupled?: unknown; secondary?: unknown} : {};
     const fonts = Array.isArray(candidate.fonts)
         ? candidate.fonts.filter(isFontChoice).map((choice) => ({...choice}))
         : [];
     const secondary = candidate.secondary && typeof candidate.secondary === "object"
-        ? candidate.secondary as {fonts?: unknown; size?: unknown}
+        ? candidate.secondary as {fonts?: unknown; defaultFontWeight?: unknown; size?: unknown}
         : {};
     const secondaryFonts = Array.isArray(secondary.fonts)
         ? secondary.fonts.filter(isFontChoice).map((choice) => ({...choice}))
         : [];
     return {
         fonts,
+        ...defaultWeightSetting(candidate.defaultFontWeight),
+        ...(isHeading(target) && candidate.useThemeWeight === true ? {useThemeWeight: true as const} : {}),
         size: typeof candidate.size === "number" && Number.isFinite(candidate.size) ? candidate.size : null,
         ...(target === "mono" || target === "math" ? {
             decoupled: candidate.decoupled === true,
             secondary: {
                 fonts: secondaryFonts,
+                ...defaultWeightSetting(secondary.defaultFontWeight),
                 size: typeof secondary.size === "number" && Number.isFinite(secondary.size) ? secondary.size : null,
             },
         } : {}),
@@ -121,17 +129,9 @@ export function clampSize(target: FontTarget, size: number | null): number | nul
     return Math.min(max, Math.max(min, Math.round(size)));
 }
 
-export function removeFontFromState(state: PluginState, id: string): PluginState {
-    const next = parseState(state);
-    next.fonts = next.fonts.filter((font) => font.id !== id);
-    const allTargets = [next.targets, ...next.presets.map((preset) => preset.targets)];
-    for (const targets of allTargets) {
-        for (const target of TARGETS) {
-            targets[target].fonts = targets[target].fonts.filter((choice) => choice.kind !== "imported" || choice.id !== id);
-            if (targets[target].secondary) targets[target].secondary!.fonts = targets[target].secondary!.fonts.filter((choice) => choice.kind !== "imported" || choice.id !== id);
-        }
-    }
-    return next;
+export function removeFontsFromState(state: PluginState, ids: ReadonlySet<string>): PluginState {
+    // parseState also removes dangling choices in all presets and both panes.
+    return parseState({...state, fonts: state.fonts.filter(font => !ids.has(font.id))});
 }
 
 export function syncActivePreset(state: PluginState): void {

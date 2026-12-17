@@ -1,3 +1,5 @@
+import {escapeHtml} from "./html";
+import {fontMenuGroups, fontMenuHtml, handleFontMenuKey, positionFontMenu, preferredImportedFont} from "./font-menu";
 import * as SiyuanAPI from "siyuan";
 import {confirm, Custom, Dialog, getAllModels, getFrontend, Menu, openTab, openWindow, Plugin, Setting, showMessage} from "siyuan";
 import "./index.scss";
@@ -10,6 +12,7 @@ import {
     groupImportedFonts,
     groupSystemFonts,
     hasDuplicateHash,
+    isItalicFont,
     MAX_FONT_BYTES,
     nameWithoutExtension,
     runtimeFamily,
@@ -24,8 +27,9 @@ import {
     PresetCatalogItem,
     resolvePresetAsset,
 } from "./example-preset";
-import {activatePreset, clampLibraryPreviewWidth, cloneTargets, parseState, removeFontFromState, syncActivePreset} from "./state";
+import {activatePreset, clampLibraryPreviewWidth, cloneTargets, parseState, removeFontsFromState, syncActivePreset} from "./state";
 import {mergeMermaidConfig, mermaidOverrides} from "./mermaid";
+import {BoldStrokeCache} from "./bold-stroke";
 import {applyGraphCanvasFontWeight} from "./graph-font";
 import {mindmapOverrides} from "./mindmap";
 import {HeadingLayout} from "./heading-layout";
@@ -35,17 +39,19 @@ import {
     BundledFontDescriptor,
     createPresetPackage,
     importedFontIdsInTargets,
+    MAX_PRESET_CONFIG_BYTES,
     MAX_PRESET_PACKAGE_BYTES,
     parsePresetConfig,
     PRESET_FILE_FORMAT,
     readPresetContainer,
     serializePreset,
+    uniquePresetName,
 } from "./preset-io";
 import {deleteFontFile, deletePluginStorage, ensureFontDirectory, FONT_STORAGE_ROOT, readFontFile, storedFontFileName, writeFontFile} from "./storage";
 import {StyleManager} from "./style-manager";
 import {FontLoader, selectedFontRequests} from "./font-loader";
-import {ADVANCED_TARGETS, HEADING_TARGETS, FontChoice, FontPreset, FontTarget, ImportedFont, ManagerMode, PluginState, SIMPLE_TARGETS, SystemFont} from "./types";
-import {supportsAssignedWeight} from "./weight-controls";
+import {ADVANCED_TARGETS, HEADING_TARGETS, isHeading, FontChoice, FontPreset, FontTarget, ImportedFont, ManagerMode, PluginState, SIMPLE_TARGETS, SystemFont} from "./types";
+import {cardWeight, closestWeight, startingWeight, supportsAssignedWeight} from "./weight-controls";
 
 const STATE_FILE = "font-manager.json";
 // The settings page opens in its own window as this custom tab.
@@ -59,7 +65,7 @@ const CUSTOM_FONT_CONTAINERS = ["docker", "android", "ios", "harmony"];
 // SiYuan's Constants.EDITOR_FONT_SIZE_DEFAULT.
 const SIYUAN_EDITOR_FONT_SIZE = 16;
 
-type TargetPane = {fonts: FontChoice[]; size: number | null};
+type TargetPane = PluginState["targets"][FontTarget];
 // Written by versions that offered community presets; removed on load.
 const LEGACY_CATALOG_CACHE_FILE = "community-catalog.json";
 
@@ -88,10 +94,13 @@ class ManagerSetting extends Setting {
 export default class SiYuanFontStudio extends Plugin {
     private state: PluginState = parseState(null);
     private styleManager?: StyleManager;
+    private readonly boldStrokes = new BoldStrokeCache();
     private headingLayout?: HeadingLayout;
     private lastHeadingSignature = "";
     private fontLoader!: FontLoader;
     private systemFonts: SystemFont[] = [];
+    private systemGroups = groupSystemFonts([]);
+    private importedGroups = groupImportedFonts([]);
     private managerDialog?: Dialog;
     private managerTab?: Custom;
     private windowChannel?: BroadcastChannel;
@@ -118,6 +127,7 @@ export default class SiYuanFontStudio extends Plugin {
     private mindmapRefreshTimer?: number;
     private lastMindmapSignature = "";
     private lastGraphSignature = "";
+    private graphRefreshTimer?: number;
     private codeBlockRefreshTimer?: number;
     private lastCodeBlockSignature = "";
     private appliedEditorFontSize: number | null = null;
@@ -143,13 +153,13 @@ export default class SiYuanFontStudio extends Plugin {
                 plugin.unmountManagerTab(this as unknown as Custom);
             },
         });
-        this.styleManager = new StyleManager();
+        this.styleManager = new StyleManager(this.boldStrokes);
         this.headingLayout = new HeadingLayout();
         this.state = parseState(await this.loadData(STATE_FILE));
+        if (this.disposed) return;
         this.sharedState = JSON.stringify(this.state);
         this.openWindowChannel();
         void this.removeLegacyCatalogCache();
-        if (this.disposed) return;
         // A tab restored with the window renders once the saved state has loaded.
         this.renderManager();
         this.observeMermaidRuntime();
@@ -169,6 +179,7 @@ export default class SiYuanFontStudio extends Plugin {
         this.themeObserver = new MutationObserver(() => {
             if (this.disposed) return;
             this.styleManager?.refreshBaselines();
+            this.headingDefaults.clear();
             this.applySettings();
             this.headingLayout?.schedule();
             if (this.managerRoot()) this.renderManager();
@@ -205,13 +216,18 @@ export default class SiYuanFontStudio extends Plugin {
         if (this.disposed) return;
         const next = parseState(await this.loadData(STATE_FILE));
         if (this.disposed) return;
+        this.activeSecondaryTab = {};
+        this.replaceState(next);
+    }
+
+    private replaceState(next: PluginState): void {
         const ids = new Set(next.fonts.map((font) => font.id));
         for (const font of this.state.fonts) if (!ids.has(font.id)) this.fontLoader.remove(font.id);
         // Font files may arrive after the settings that reference them.
         this.fontLoader.clearFailures();
         this.state = next;
+        this.headingDefaults.clear();
         this.sharedState = JSON.stringify(next);
-        this.activeSecondaryTab = {};
         this.applySettings();
         if (this.managerRoot()) this.renderManager();
     }
@@ -245,6 +261,7 @@ export default class SiYuanFontStudio extends Plugin {
         this.themeObserver?.disconnect();
         this.siyuanStyleObserver?.disconnect();
         this.graphObserver?.disconnect();
+        if (this.graphRefreshTimer !== undefined) window.clearTimeout(this.graphRefreshTimer);
         this.mermaidScriptObserver?.disconnect();
         if (this.mermaidRefreshTimer !== undefined) window.clearTimeout(this.mermaidRefreshTimer);
         if (this.mindmapRefreshTimer !== undefined) window.clearTimeout(this.mindmapRefreshTimer);
@@ -286,8 +303,10 @@ export default class SiYuanFontStudio extends Plugin {
 
     private async ensureFont(font: ImportedFont, emoji = false): Promise<void> {
         if (!await this.fontLoader.ensure(font, emoji) || this.disposed) return;
-        this.applySettings();
-        this.managerRoot()?.querySelectorAll<HTMLElement>(`[data-library-group="${font.id}"]`).forEach(row => {
+        const selected = selectedFontRequests(this.state).some(request => request.id === font.id && request.emoji === emoji);
+        if (selected) this.applySettings();
+        else if (!this.managerRoot()) this.fontLoader.releasePreviews(this.state);
+        this.managerRoot()?.querySelectorAll<HTMLElement>(`[data-library-group="${CSS.escape(font.id)}"]`).forEach(row => {
             row.classList.toggle("bfm-font--error", Boolean(this.fontLoader.statuses.get(font.id)?.error));
         });
     }
@@ -299,8 +318,13 @@ export default class SiYuanFontStudio extends Plugin {
         const loadedIds = new Set(this.fontLoader.faces.keys());
         const emojiLoadedIds = new Set(this.fontLoader.emojiFaces.keys());
         const editorFontSize = editorFontSizeAPI();
-        this.styleManager?.apply(this.state, loadedIds, emojiLoadedIds, {cssEditorFontSize: !editorFontSize});
         this.applyEditorFontSize(editorFontSize);
+        this.styleManager?.apply(this.state, loadedIds, emojiLoadedIds, {
+            cssEditorFontSize: !editorFontSize,
+            systemFonts: this.systemFonts,
+            fontUrls: this.fontLoader.urls,
+            headingSize: target => this.headingDefaults.get(target)?.size ?? this.headingSize(target),
+        });
         this.refreshDefaultSizes();
         const headingSignature = JSON.stringify([
             this.state.targets.ui.fonts, this.state.targets.content,
@@ -311,24 +335,26 @@ export default class SiYuanFontStudio extends Plugin {
             this.lastHeadingSignature = headingSignature;
             this.headingLayout?.schedule();
         }
-        const mindmapSignature = JSON.stringify(mindmapOverrides(this.state, loadedIds));
+        const mindmapSignature = JSON.stringify(mindmapOverrides(this.state, loadedIds, this.systemFonts, this.boldStrokes));
         if (mindmapSignature !== this.lastMindmapSignature) {
             this.lastMindmapSignature = mindmapSignature;
             this.scheduleMindmapRefresh();
         }
-        const graphSignature = JSON.stringify([this.state.targets.graph.fonts, Array.from(loadedIds)]);
+        const graphSignature = JSON.stringify([this.state.targets.graph, this.systemFonts.length, Array.from(loadedIds)]);
         if (graphSignature !== this.lastGraphSignature) {
             this.lastGraphSignature = graphSignature;
-            this.updateGraphModels();
+            // Avoid asking the kernel to rebuild the graph for every slider tick.
+            if (this.graphRefreshTimer !== undefined) window.clearTimeout(this.graphRefreshTimer);
+            this.graphRefreshTimer = window.setTimeout(() => this.updateGraphModels(), 120);
         }
         const {content, mono} = this.state.targets;
-        const codeBlockSignature = JSON.stringify([content.size, content.fonts, mono, Array.from(loadedIds)]);
+        const codeBlockSignature = JSON.stringify([content, mono, Array.from(loadedIds)]);
         if (codeBlockSignature !== this.lastCodeBlockSignature) {
             // The first signature describes the code blocks SiYuan already rendered.
             if (this.lastCodeBlockSignature) this.scheduleCodeBlockRefresh();
             this.lastCodeBlockSignature = codeBlockSignature;
         }
-        const mermaidSignature = JSON.stringify(mermaidOverrides(this.state, loadedIds));
+        const mermaidSignature = JSON.stringify(mermaidOverrides(this.state, loadedIds, this.systemFonts, this.boldStrokes));
         if (mermaidSignature !== this.lastMermaidSignature) {
             this.lastMermaidSignature = mermaidSignature;
             this.scheduleMermaidRefresh();
@@ -341,6 +367,7 @@ export default class SiYuanFontStudio extends Plugin {
         const size = this.state.targets.content.size;
         if (!setEditorFontSize || size === null || size === this.appliedEditorFontSize) return;
         this.appliedEditorFontSize = size;
+        this.headingDefaults.clear();
         if (window.siyuan.config?.editor.fontSize !== size) setEditorFontSize(size, {notify: false});
     }
 
@@ -391,13 +418,13 @@ export default class SiYuanFontStudio extends Plugin {
 
     private updateGraphModels(): void {
         if (this.disposed || !supportsGraphFonts()) return;
-        const family = getComputedStyle(document.body).getPropertyValue("--b3-font-family-graph").trim();
-        if (!family) return;
-        const rawWeight = getComputedStyle(document.body).getPropertyValue("--bfm-font-weight-graph").trim();
+        const style = getComputedStyle(document.body);
+        const rawWeight = style.getPropertyValue("--bfm-font-weight-graph").trim();
+        const stroke = Number(style.getPropertyValue("--bfm-graph-stroke-em")) || 0;
         const parsedWeight = Number(rawWeight);
         const weight = rawWeight && Number.isFinite(parsedWeight) ? parsedWeight : null;
         document.querySelectorAll<HTMLCanvasElement>("canvas.graph__labels")
-            .forEach((canvas) => applyGraphCanvasFontWeight(canvas, weight));
+            .forEach((canvas) => applyGraphCanvasFontWeight(canvas, weight, stroke));
         type GraphModel = {
             onGraph?: (selectedId?: string, resetLayout?: boolean) => void;
         };
@@ -415,7 +442,9 @@ export default class SiYuanFontStudio extends Plugin {
         if (this.disposed) return;
         this.patchMermaidRuntime();
         const attachLoadListener = (script: HTMLScriptElement) => {
-            script.addEventListener("load", () => this.patchMermaidRuntime(), {once: true});
+            script.addEventListener("load", () => {
+                if (this.patchMermaidRuntime()) this.scheduleMermaidRefresh();
+            }, {once: true});
         };
         document.querySelectorAll<HTMLScriptElement>("#protyleMermaidScript").forEach(attachLoadListener);
         this.mermaidScriptObserver = new MutationObserver((records) => {
@@ -437,7 +466,7 @@ export default class SiYuanFontStudio extends Plugin {
         const original = runtime.initialize;
         const wrapped: MermaidRuntime["initialize"] = (options) => {
             const loadedIds = new Set(this.fontLoader.faces.keys());
-            return original.call(runtime, mergeMermaidConfig(options, mermaidOverrides(this.state, loadedIds)));
+            return original.call(runtime, mergeMermaidConfig(options, mermaidOverrides(this.state, loadedIds, this.systemFonts, this.boldStrokes)));
         };
         runtime.initialize = wrapped;
         this.mermaidRuntime = runtime;
@@ -491,6 +520,8 @@ export default class SiYuanFontStudio extends Plugin {
         const unique = new Map<string, SystemFont>();
         for (const font of [...custom, ...system]) unique.set(`${font.family}\u0000${font.weight}`, font);
         this.systemFonts = Array.from(unique.values()).sort((a, b) => a.displayName.localeCompare(b.displayName));
+        this.systemGroups = groupSystemFonts(this.systemFonts);
+        this.applySettings();
         if (this.managerRoot()) this.renderManager();
     }
 
@@ -520,6 +551,7 @@ export default class SiYuanFontStudio extends Plugin {
 
     private openManager(): void {
         this.styleManager?.refreshBaselines();
+        this.headingDefaults.clear();
         const nativeSize = window.siyuan.config?.editor.fontSize;
         const content = this.state.targets.content;
         if (editorFontSizeAPI() && content.size !== null && content.size === this.appliedEditorFontSize && nativeSize && nativeSize !== content.size) {
@@ -550,6 +582,7 @@ export default class SiYuanFontStudio extends Plugin {
                 if (this.managerDialog !== dialog) return;
                 this.disconnectFontPreviewObservers();
                 this.managerDialog = undefined;
+                if (!this.managerTab) this.fontLoader.releasePreviews(this.state);
             },
         });
         this.managerDialog.element.querySelector<HTMLButtonElement>(".b3-dialog__action button")?.addEventListener("click", () => this.managerDialog?.destroy());
@@ -575,6 +608,7 @@ export default class SiYuanFontStudio extends Plugin {
         if (this.managerTab !== custom) return;
         this.disconnectFontPreviewObservers();
         this.managerTab = undefined;
+        if (!this.managerDialog) this.fontLoader.releasePreviews(this.state);
     }
 
     private async openManagerWindow(): Promise<void> {
@@ -664,20 +698,14 @@ export default class SiYuanFontStudio extends Plugin {
 
     private receiveState(serialized: string): void {
         if (serialized === this.sharedState) return;
-        const next = parseState(JSON.parse(serialized));
-        this.sharedState = serialized;
-        const ids = new Set(next.fonts.map((font) => font.id));
-        for (const font of this.state.fonts) if (!ids.has(font.id)) this.fontLoader.remove(font.id);
-        this.fontLoader.clearFailures();
-        this.state = next;
-        this.applySettings();
-        if (this.managerRoot()) this.renderManager();
+        this.replaceState(parseState(JSON.parse(serialized)));
     }
 
     private renderManager(): void {
         const root = this.managerRoot();
         if (!root) return;
         this.disconnectFontPreviewObservers();
+        this.importedGroups = groupImportedFonts(this.state.fonts);
         root.style.setProperty("--bfm-library-preview-width", `${this.state.layout.libraryPreviewWidth}px`);
         const primaryOpen = root.querySelector<HTMLDetailsElement>(".bfm-primary")?.open ?? true;
         const headingsOpen = root.querySelector<HTMLDetailsElement>(".bfm-headings")?.open ?? false;
@@ -738,13 +766,13 @@ export default class SiYuanFontStudio extends Plugin {
                 event.stopPropagation();
                 const menu = root.querySelector<HTMLElement>(`[data-font-menu="${button.dataset.fontTrigger}"]`);
                 root.querySelectorAll<HTMLElement>("[data-font-menu]").forEach((item) => {
-                    if (item !== menu) this.closeFontMenu(item);
+                    if (item !== menu && !item.hidden) this.closeFontMenu(item);
                 });
                 if (menu) {
                     if (menu.hidden) {
                         menu.hidden = false;
                         this.populateFontMenu(menu);
-                        requestAnimationFrame(() => menu.querySelector<HTMLInputElement>("input")?.focus());
+                        menu.querySelector<HTMLInputElement>("input")?.focus({preventScroll: true});
                     } else {
                         this.closeFontMenu(menu);
                     }
@@ -765,21 +793,18 @@ export default class SiYuanFontStudio extends Plugin {
             const input = event.currentTarget as HTMLInputElement;
             void this.importPresetFiles(Array.from(input.files || [])).finally(() => { input.value = ""; });
         });
-        root.querySelectorAll<HTMLInputElement>("input[data-role='font-search']").forEach((input) => {
-            input.addEventListener("click", (event) => event.stopPropagation());
-            input.addEventListener("input", () => this.filterFontOptions(root, input.dataset.target as FontTarget, input.value));
-        });
-        root.querySelectorAll<HTMLElement>("[data-font-menu]").forEach((menu) => {
-            menu.addEventListener("click", (event) => {
-                const button = (event.target as Element).closest<HTMLButtonElement>("button[data-font-value]");
-                if (!button || !menu.contains(button)) return;
+        root.querySelectorAll<HTMLElement>("[data-font-menu]").forEach(menu => {
+            menu.addEventListener("keydown", event => handleFontMenuKey(event, () => this.closeFontMenu(menu)));
+            menu.addEventListener("click", event => {
                 event.stopPropagation();
-                void this.toggleFont(button.dataset.target as FontTarget, button.dataset.secondary === "true", button.dataset.fontValue!);
+                const button = (event.target as Element).closest<HTMLButtonElement>("button[data-font-value]");
+                if (button) void this.toggleFont(menu.dataset.target as FontTarget, menu.dataset.secondary === "true", button.dataset.fontValue!);
             });
         });
         root.querySelectorAll<HTMLButtonElement>("button[data-remove-font]").forEach((button) => {
             button.addEventListener("click", () => void this.removeAssignedFont(button.dataset.target as FontTarget, button.dataset.secondary === "true", Number(button.dataset.index)));
         });
+        this.bindCardWeights(root);
         root.querySelectorAll<HTMLInputElement>("input[data-variable-weight]").forEach((input) => {
             input.addEventListener("input", () => {
                 const target = input.dataset.target as FontTarget;
@@ -820,11 +845,15 @@ export default class SiYuanFontStudio extends Plugin {
         this.bindAssignmentDragging(root);
         this.bindLibraryDragging(root);
         this.bindLibraryColumnResizing(root);
-        root.addEventListener("click", () => root.querySelectorAll<HTMLElement>("[data-font-menu]").forEach((menu) => this.closeFontMenu(menu)));
+        // The manager root survives innerHTML replacements.
+        root.onclick = () => {
+            const open = root.querySelector<HTMLElement>("[data-font-menu]:not([hidden])");
+            if (open) this.closeFontMenu(open);
+        };
         root.querySelectorAll<HTMLInputElement>("input[data-role='size']").forEach((input) => {
             input.addEventListener("input", () => {
                 // Preserve fractional theme defaults, while manual adjustments still use whole pixels.
-                if (input.dataset.target === "math" || input.dataset.target === "mono") {
+                if (input.dataset.target === "math" || input.dataset.target === "mono" || isHeading(input.dataset.target as FontTarget)) {
                     const min = input.dataset.target === "math" ? 8 : 9;
                     input.value = String(Math.max(min, Math.min(72, Math.round(Number(input.value)))));
                 }
@@ -833,7 +862,7 @@ export default class SiYuanFontStudio extends Plugin {
                 const target = input.dataset.target as FontTarget;
                 const secondary = input.dataset.secondary === "true";
                 this.settingsFor(target, secondary).size = Number(input.value);
-                root.querySelector<HTMLButtonElement>(`button[data-reset-size="${target}"][data-secondary="${secondary}"]`)?.classList.add("bfm-reset--active");
+                if (target === "content" || isHeading(target)) this.headingDefaults.clear();
                 this.applySettings();
             });
             input.addEventListener("change", () => void this.commitSize(input.dataset.target as FontTarget, input.dataset.secondary === "true", Number(input.value)));
@@ -871,29 +900,21 @@ export default class SiYuanFontStudio extends Plugin {
         });
         for (const input of root.querySelectorAll<HTMLInputElement>("input[data-role='font-search']")) {
             const value = searchValues.get(`${input.dataset.target}-${input.dataset.secondary}`);
-            if (value) {
-                input.value = value;
-                this.filterFontOptions(root, input.dataset.target as FontTarget, value);
-            }
+            if (value) input.value = value;
         }
+        root.scrollTop = managerScrollTop;
         if (openMenu) {
             const menu = root.querySelector<HTMLElement>(`[data-font-menu="${openMenu}"]`);
             if (menu) {
                 menu.hidden = false;
                 this.populateFontMenu(menu);
-                root.scrollTop = managerScrollTop;
-                const options = menu.querySelector<HTMLElement>(".bfm-font-menu__options");
-                const input = menu.querySelector<HTMLInputElement>("input[data-role='font-search']");
-                if (input?.value) this.filterFontOptions(root, input.dataset.target as FontTarget, input.value);
-                if (options) options.scrollTop = openMenuScrollTop;
-                requestAnimationFrame(() => {
-                    root.scrollTop = managerScrollTop;
-                    if (options) options.scrollTop = openMenuScrollTop;
-                    menu.querySelector<HTMLInputElement>("input")?.focus({preventScroll: true});
-                });
+                menu.querySelector<HTMLElement>(".bfm-font-menu__options")!.scrollTop = openMenuScrollTop;
+                menu.querySelector("input")?.focus({preventScroll: true});
             }
         }
     }
+
+    private readonly headingDefaults = new Map<FontTarget, {size: number; weight: number}>();
 
     private headingSize(target: FontTarget): number {
         // Measure the current theme without changing document content or saving an override.
@@ -907,8 +928,11 @@ export default class SiYuanFontStudio extends Plugin {
         probe.appendChild(heading);
         document.body.appendChild(probe);
         try {
-            const size = Number.parseFloat(getComputedStyle(heading).fontSize);
-            return Number.isFinite(size) && size > 0 ? Math.round(size * 100) / 100 : window.siyuan.config?.editor.fontSize || 16;
+            const computed = getComputedStyle(heading);
+            const size = Number.parseFloat(computed.fontSize);
+            const measured = Number.isFinite(size) && size > 0 ? Math.round(size * 100) / 100 : window.siyuan.config?.editor.fontSize || 16;
+            this.headingDefaults.set(target, {size: measured, weight: Number(computed.fontWeight) || 700});
+            return measured;
         } finally {
             probe.remove();
         }
@@ -918,7 +942,7 @@ export default class SiYuanFontStudio extends Plugin {
         const config = this.state.targets[target];
         const label = this.i18n[`${target}Font`];
         const description = this.i18n[`${target}Description`] || "";
-        const bounds = HEADING_TARGETS.includes(target as typeof HEADING_TARGETS[number]) ? {min: 9, max: 72, fallback: config.size ?? this.headingSize(target)}
+        const bounds = isHeading(target) ? {min: 9, max: 72, fallback: this.headingSize(target)}
             : target === "ui" ? {min: 10, max: 24, fallback: 14}
             : target === "content" ? {min: 9, max: 72, fallback: window.siyuan.config?.editor.fontSize || 16}
                 : target === "emoji" || target === "graph" ? {min: 8, max: 72, fallback: 19}
@@ -963,7 +987,7 @@ export default class SiYuanFontStudio extends Plugin {
             const active = preset.id === this.state.activePresetId;
             menu.addItem({
                 icon: active ? "iconSelect" : undefined,
-                label: this.presetDisplayName(preset),
+                label: escapeHtml(this.presetDisplayName(preset)),
                 current: active,
                 click: () => this.activatePresetById(preset.id),
             });
@@ -1202,11 +1226,11 @@ export default class SiYuanFontStudio extends Plugin {
             if (!withFonts) {
                 downloadFile(new Blob([serializePreset(preset, this.state.fonts, displayName)], {type: "application/json;charset=utf-8"}), `${safeFileName(displayName)}.${PRESET_FILE_FORMAT}.json`);
             } else {
-                const includedIds = importedFontIdsInTargets(preset.targets);
+                const includedIds = importedFontIdsInTargets(preset.targets, this.state.fonts);
                 if (includeUnused) {
                     const usedByAnyPreset = new Set<string>();
                     for (const item of this.state.presets) {
-                        for (const id of importedFontIdsInTargets(item.targets)) usedByAnyPreset.add(id);
+                        for (const id of importedFontIdsInTargets(item.targets, this.state.fonts)) usedByAnyPreset.add(id);
                     }
                     for (const font of this.state.fonts) if (!usedByAnyPreset.has(font.id)) includedIds.add(font.id);
                 }
@@ -1221,7 +1245,8 @@ export default class SiYuanFontStudio extends Plugin {
             this.presetTransferDialog?.destroy();
             showMessage(this.i18n.exportPresetSuccess, 3500, "info");
         } catch (error) {
-            showMessage(`${this.i18n.exportPresetFailed}: ${escapeHtml(errorMessage(error))}`, 6000, "error");
+            const detail = error instanceof Error && error.message === "package-too-large" ? this.i18n.presetPackageTooLarge : errorMessage(error);
+            showMessage(`${this.i18n.exportPresetFailed}: ${escapeHtml(detail)}`, 6000, "error");
         }
     }
 
@@ -1234,7 +1259,7 @@ export default class SiYuanFontStudio extends Plugin {
         const failures: string[] = [];
         for (const file of files) {
             try {
-                if (file.size > MAX_PRESET_PACKAGE_BYTES) throw new Error(this.i18n.presetPackageTooLarge);
+                if (file.size > (file.name.toLowerCase().endsWith(".json") ? MAX_PRESET_CONFIG_BYTES : MAX_PRESET_PACKAGE_BYTES)) throw new Error("package-too-large");
                 const container = readPresetContainer(new Uint8Array(await file.arrayBuffer()), file.name);
                 parsePresetConfig(container.config, this.state.fonts);
                 for (const bundled of container.bundledFonts) {
@@ -1255,7 +1280,7 @@ export default class SiYuanFontStudio extends Plugin {
                 const parsed = parsePresetConfig(container.config, this.state.fonts);
                 const preset: FontPreset = {
                     id: `preset-${createId()}`,
-                    name: this.uniquePresetName(parsed.name),
+                    name: uniquePresetName(parsed.name, this.state.presets.map(item => this.presetDisplayName(item))),
                     targets: parsed.targets,
                 };
                 this.state.presets.push(preset);
@@ -1294,10 +1319,6 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private async validateBundledFont(descriptor: BundledFontDescriptor, data: Uint8Array<ArrayBuffer>): Promise<void> {
-        const extension = descriptor.extension.toLocaleLowerCase();
-        if (!SUPPORTED_EXTENSIONS.has(extension) || data.byteLength > MAX_FONT_BYTES || descriptor.size !== data.byteLength) {
-            throw new Error(this.i18n.invalidFont);
-        }
         if (await sha256(data.buffer) !== descriptor.sha256) throw new Error(this.i18n.invalidFont);
     }
 
@@ -1318,20 +1339,11 @@ export default class SiYuanFontStudio extends Plugin {
             ...metadata,
         };
         const file = new File([data], descriptor.originalName);
-        const testFace = new FontFace(`BFM_VALIDATE_${font.id}`, data.buffer.slice(0));
+        const testFace = new FontFace(`BFM_VALIDATE_${font.id}`, data.buffer);
         await testFace.load();
         await writeFontFile(font, file, this.app.appId);
         this.state.fonts.push(font);
         return true;
-    }
-
-    private uniquePresetName(rawName: string): string {
-        const base = rawName.trim().slice(0, 100) || this.i18n.importedPreset;
-        const names = new Set(this.state.presets.map((preset) => this.presetDisplayName(preset).toLocaleLowerCase()));
-        if (!names.has(base.toLocaleLowerCase())) return base;
-        let index = 2;
-        while (names.has(`${base} (${index})`.toLocaleLowerCase())) index++;
-        return `${base} (${index})`.slice(0, 100);
     }
 
     private openPresetNameDialog(id?: string): void {
@@ -1384,7 +1396,7 @@ export default class SiYuanFontStudio extends Plugin {
     private confirmDeletePreset(id: string): void {
         const preset = this.state.presets.find((item) => item.id === id);
         if (!preset || this.state.presets.length <= 1) return;
-        confirm(this.i18n.deletePreset, this.i18n.confirmDeletePreset.replace("${name}", this.presetDisplayName(preset)), () => void this.deletePreset(id));
+        confirm(this.i18n.deletePreset, this.i18n.confirmDeletePreset.replace("${name}", () => escapeHtml(this.presetDisplayName(preset))), () => void this.deletePreset(id));
     }
 
     private async deletePreset(id: string): Promise<void> {
@@ -1402,18 +1414,74 @@ export default class SiYuanFontStudio extends Plugin {
         this.renderManager();
     }
 
+    private cardWeightModel(target: FontTarget, pane: TargetPane) {
+        return cardWeight(target, pane, this.state, this.systemFonts, this.headingDefaults.get(target)?.weight);
+    }
+
+    private bindCardWeights(root: HTMLElement): void {
+        root.querySelectorAll<HTMLElement>("[data-weight-row]").forEach(row => {
+            const pane = this.settingsFor(row.dataset.target as FontTarget, row.dataset.secondary === "true");
+            const model = this.cardWeightModel(row.dataset.target as FontTarget, pane);
+            const slider = row.querySelector<HTMLInputElement>('input[type="range"]')!;
+            const number = row.querySelector<HTMLInputElement>('input[type="number"]')!;
+            const apply = (position: number) => {
+                model.set(position);
+                slider.value = String(position);
+                slider.setAttribute("aria-valuetext", String(model.weights?.[position] ?? position));
+                number.value = String(model.weights?.[position] ?? position);
+                this.applySettings();
+            };
+            slider.addEventListener("input", () => apply(Number(slider.value)));
+            slider.addEventListener("change", () => {
+                void this.persist();
+                // Switching to a variable face can change the controls and their bounds.
+                if (model.weights) {
+                    this.renderManager();
+                    root.querySelector<HTMLInputElement>(`[data-weight-row][data-target="${row.dataset.target}"][data-secondary="${row.dataset.secondary}"] input[type="range"]`)?.focus({preventScroll: true});
+                }
+            });
+            number.addEventListener("change", () => {
+                const weight = number.valueAsNumber;
+                if (Number.isFinite(weight)) {
+                    const position = model.weights ? closestWeight(model.weights, weight)
+                        : Math.min(model.max, Math.max(model.min, Math.round(weight)));
+                    apply(position);
+                    void this.persist();
+                }
+                this.renderManager();
+            });
+            row.querySelector("button")!.addEventListener("click", () => {
+                if (model.clear) model.clear();
+                else model.set(model.reset);
+                this.applySettings();
+                void this.persist();
+                this.renderManager();
+            });
+        });
+    }
+
     private settingControlsHtml(target: FontTarget, secondary: boolean, bounds: {min: number; max: number; fallback: number}): string {
         const config = this.settingsFor(target, secondary);
         const relativeSize = target === "math" || target === "mono";
         const size = config.size ?? (relativeSize ? this.defaultSize(target, secondary) : bounds.fallback);
-        const min = relativeSize ? Math.min(bounds.min, size) : bounds.min;
-        const max = relativeSize ? Math.max(bounds.max, size) : bounds.max;
-        const supportsSize = target !== "emoji" && target !== "graph";
-        const sizeControls = supportsSize ? `<div class="bfm-size"><input type="range" aria-label="${escapeHtml(this.i18n[`${target}Font`])}" data-role="size" data-target="${target}" data-secondary="${secondary}" min="${min}" max="${max}" step="${relativeSize ? "any" : "1"}" value="${size}"><output data-size-output="${target}-${secondary}">${size}px</output></div>` : "";
-        const resetSize = supportsSize ? `<button class="b3-button bfm-reset ${config.size === null ? "" : "bfm-reset--active"}" data-reset-size="${target}" data-secondary="${secondary}">${this.i18n.resetSize}</button>` : "";
-        return `<div class="bfm-setting-pane">${this.fontPickerHtml(target, secondary, config.fonts)}
-  ${sizeControls}
-  <div class="bfm-target__actions"><button class="b3-button bfm-reset ${config.fonts.length ? "bfm-reset--active" : ""}" data-reset-font="${target}" data-secondary="${secondary}">${this.i18n.resetFont}</button>${resetSize}</div></div>`;
+        const min = Math.min(bounds.min, size);
+        const max = Math.max(bounds.max, size);
+        const picker = this.fontPickerHtml(target, secondary, config.fonts);
+        if (!supportsAssignedWeight(target)) return `<div class="bfm-setting-pane">${picker}</div>`;
+        const weight = this.cardWeightModel(target, config);
+        const value = weight.weights?.[weight.value] ?? weight.value;
+        const locked = weight.min === weight.max ? "disabled" : "";
+        const attrs = `data-target="${target}" data-secondary="${secondary}"`;
+        const reset = (label: string, attributes: string) => `<button type="button" class="bfm-card-reset" title="${label}" aria-label="${label}" ${attributes}>↺</button>`;
+        return `<div class="bfm-setting-pane">${picker}
+  <div class="bfm-card-row" data-weight-row ${attrs} ${weight.synthetic ? `title="${escapeHtml(this.i18n.syntheticBoldHint)}"` : ""}>
+    <span>${this.i18n.fontWeight}</span><input aria-label="${this.i18n.fontWeight}" type="range" min="${weight.min}" max="${weight.max}" value="${weight.value}" aria-valuetext="${weight.inherited ? this.i18n.inheritedWeight : value}" ${locked}>
+    <input aria-label="${this.i18n.fontWeight}" type="number" placeholder="${this.i18n.inheritedWeight}" min="${weight.weights?.[0] ?? weight.min}" max="${weight.weights?.at(-1) ?? weight.max}" value="${weight.inherited ? "" : value}" ${locked}>
+    ${reset(this.i18n.resetWeight, weight.clear ? "" : locked)}
+  </div>
+  ${target === "graph" ? "" : `  <div class="bfm-card-row"><span>${this.i18n.fontSize}</span><input type="range" aria-label="${this.i18n.fontSize}" data-role="size" ${attrs} min="${min}" max="${max}" step="${relativeSize || isHeading(target) ? "any" : "1"}" value="${size}">
+    <output data-size-output="${target}-${secondary}">${size}px</output>${reset(this.i18n.resetSize, `data-reset-size="${target}" ${attrs}`)}
+  </div>`}</div>`;
     }
 
     private refreshDefaultSizes(): void {
@@ -1469,13 +1537,18 @@ export default class SiYuanFontStudio extends Plugin {
         }
     }
 
+    private followLabel(target: FontTarget): string {
+        return isHeading(target) ? this.i18n.followDocument : `${this.i18n.followSiyuan}（${this.baselineDisplayName(target)}）`;
+    }
+
     private fontPickerHtml(target: FontTarget, secondary: boolean, selected: FontChoice[]): string {
-        const followLabel = HEADING_TARGETS.includes(target as typeof HEADING_TARGETS[number]) ? this.i18n.followDocument : `${this.i18n.followSiyuan}（${this.baselineDisplayName(target)}）`;
-        const labelFor = (choice: FontChoice) => choice.kind === "imported" ? this.importedGroupFor(choice.id)?.familyName || this.state.fonts.find((font) => font.id === choice.id)?.displayName || this.i18n.missing : choice.kind === "system" ? this.systemFontGroups().find((group) => group.family === choice.family)?.displayName || choice.displayName : followLabel;
+        const followLabel = this.followLabel(target);
+        const labelFor = (choice: FontChoice) => choice.kind === "imported" ? this.importedGroupFor(choice.id)?.familyName || this.state.fonts.find((font) => font.id === choice.id)?.displayName || this.i18n.missing : choice.kind === "system" ? this.systemGroups.find((group) => group.family === choice.family)?.displayName || choice.displayName : followLabel;
         const stack = selected.length ? selected.map((choice, index) => `<div class="bfm-stack__item" draggable="false" data-stack-item data-target="${target}" data-secondary="${secondary}" data-index="${index}"><span class="bfm-drag" draggable="true" title="${this.i18n.dragToSort}">⠿</span><div class="bfm-stack__main"><span>${escapeHtml(labelFor(choice))}</span>${this.assignedWeightControlHtml(choice, target, secondary, index)}</div><button type="button" data-remove-font data-target="${target}" data-secondary="${secondary}" data-index="${index}" aria-label="${this.i18n.remove}">×</button></div>`).join("") : `<div class="bfm-stack__default">${escapeHtml(followLabel)}</div>`;
         const scope = `${target}-${secondary}`;
         return `<div class="bfm-stack" data-stack="${scope}">${stack}</div><div class="bfm-font-picker">
-  <button type="button" class="b3-button b3-button--outline bfm-font-picker__trigger" data-font-trigger="${scope}"><span>＋ ${this.i18n.selectFonts}</span><span class="bfm-font-picker__chevron" aria-hidden="true"></span></button>
+  <button type="button" class="b3-button b3-button--outline bfm-font-picker__trigger" data-font-trigger="${scope}" aria-expanded="false"><span>＋ ${this.i18n.selectFonts}</span><span class="bfm-font-picker__chevron" aria-hidden="true"></span></button>
+  ${selected.length ? `<button type="button" class="bfm-card-reset" data-reset-font="${target}" data-secondary="${secondary}" title="${this.i18n.resetFont}" aria-label="${this.i18n.resetFont}">↺</button>` : ""}
   <div class="bfm-font-menu" data-font-menu="${scope}" data-target="${target}" data-secondary="${secondary}" hidden>
     <input class="b3-text-field fn__block" type="search" data-role="font-search" data-target="${target}" data-secondary="${secondary}" placeholder="${this.i18n.searchFonts}">
     <p class="bfm-font-menu__hint">${this.i18n.fontSelectionHint}</p>
@@ -1485,125 +1558,88 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private importedGroupFor(fontId: string) {
-        return groupImportedFonts(this.state.fonts).find((group) => group.fonts.some((font) => font.id === fontId));
-    }
-
-    private preferredImportedFont(fonts: ImportedFont[]): ImportedFont {
-        return fonts.find((font) => (font.fontWeight || 400) === 400) || fonts[0];
-    }
-
-    private systemFontGroups() {
-        return groupSystemFonts(this.systemFonts);
+        return this.importedGroups.find((group) => group.fonts.some((font) => font.id === fontId));
     }
 
     private fontChoiceKey(choice: FontChoice): string {
         if (choice.kind === "default") return "default";
         if (choice.kind === "imported") {
             const group = this.importedGroupFor(choice.id);
-            return `imported:${group ? this.preferredImportedFont(group.fonts).id : choice.id}`;
+            return `imported:${group ? preferredImportedFont(group.fonts).id : choice.id}`;
         }
-        const group = this.systemFontGroups().find((item) => item.family === choice.family);
+        const group = this.systemGroups.find((item) => item.family === choice.family);
         return `system:${group?.preferred.index ?? this.systemFonts.findIndex((font) => font.family === choice.family && font.weight === choice.weight)}`;
     }
 
     private assignedWeightControlHtml(choice: FontChoice, target: FontTarget, secondary: boolean, index: number): string {
         if (choice.kind === "default") return "";
+        const primary = !index && supportsAssignedWeight(target);
+        if (primary && choice.kind === "system") return "";
         const supportsWeight = supportsAssignedWeight(target);
         if (choice.kind === "imported") {
             const font = this.state.fonts.find((item) => item.id === choice.id);
             if (!font) return "";
+            const group = this.importedGroupFor(choice.id);
+            if (primary && !group?.fonts.some(variant => isItalicFont(variant) !== isItalicFont(font))) return "";
             const axis = font.variationAxes?.wght;
-            if (axis && supportsWeight) {
+            if (!primary && axis && supportsWeight) {
                 const weight = Math.min(axis.max, Math.max(axis.min, choice.weight ?? axis.default));
                 return `<div class="bfm-stack__weight bfm-stack__weight--variable"><input type="range" min="${axis.min}" max="${axis.max}" step="1" value="${weight}" data-variable-weight data-target="${target}" data-secondary="${secondary}" data-index="${index}" aria-label="${escapeHtml(axis.name)}"><input class="b3-text-field" type="number" min="${axis.min}" max="${axis.max}" step="1" value="${weight}" data-variable-weight-number data-target="${target}" data-secondary="${secondary}" data-index="${index}" aria-label="${escapeHtml(axis.name)}"></div>`;
             }
-            if (axis) return `<select class="b3-select bfm-stack__weight" disabled aria-label="${escapeHtml(axis.name)}"><option>${this.i18n.variableWeight} · ${axis.min}–${axis.max}</option></select>`;
-            const group = this.importedGroupFor(choice.id);
+            if (!primary && axis) return `<select class="b3-select bfm-stack__weight" disabled aria-label="${escapeHtml(axis.name)}"><option>${this.i18n.variableWeight} · ${axis.min}–${axis.max}</option></select>`;
             if (group && group.fonts.length > 1) return `<select class="b3-select bfm-stack__weight" data-imported-variant data-target="${target}" data-secondary="${secondary}" data-index="${index}" aria-label="${escapeHtml(group.familyName)}">${group.fonts.map((variant) => `<option value="${escapeHtml(variant.id)}" ${variant.id === choice.id ? "selected" : ""}>${escapeHtml(variant.fontStyle || "Regular")} · ${variant.fontWeight || 400}</option>`).join("")}</select>`;
             if (group) return `<select class="b3-select bfm-stack__weight" disabled aria-label="${escapeHtml(group.familyName)}"><option>${escapeHtml(font.fontStyle || fontWeightName(font.fontWeight || 400))} · ${font.fontWeight || 400}</option></select>`;
             return "";
         }
-        const group = this.systemFontGroups().find((item) => item.family === choice.family);
+        const group = this.systemGroups.find((item) => item.family === choice.family);
         if (!group) return "";
         const disabled = !supportsWeight || group.fonts.length < 2;
         return `<select class="b3-select bfm-stack__weight" ${disabled ? "disabled" : `data-system-weight data-target="${target}" data-secondary="${secondary}" data-index="${index}"`} aria-label="${escapeHtml(choice.family)}">${group.fonts.map(({font}) => `<option value="${font.weight}" ${font.weight === choice.weight ? "selected" : ""}>${fontWeightName(font.weight)} · ${font.weight}</option>`).join("")}</select>`;
     }
 
-    private fontOptionHtml(target: FontTarget, secondary: boolean, selected: FontChoice[], value: string, label: string, preview: {family?: string; weight?: number; importedId?: string; searchText?: string; weightCount?: number; variableWeight?: boolean} = {}): string {
-        const selectedIndex = selected.findIndex((choice) => this.fontChoiceKey(choice) === value);
-        const isSelected = selectedIndex >= 0;
-        const previewData = preview.importedId ? ` data-preview-font-id="${escapeHtml(preview.importedId)}"`
-            : preview.family ? ` data-preview-family="${escapeHtml(preview.family)}" data-preview-weight="${preview.weight || 400}"` : "";
-        const weightNote = preview.variableWeight ? this.i18n.variableWeight
-            : (preview.weightCount || 0) > 1 ? this.i18n.fontWeightsCount.replace("${count}", String(preview.weightCount)) : "";
-        return `<button type="button" class="bfm-font-option ${isSelected ? "bfm-font-option--selected" : ""}" data-font-value="${escapeHtml(value)}" data-target="${target}" data-secondary="${secondary}" data-search-text="${escapeHtml(preview.searchText || label.toLocaleLowerCase())}" aria-pressed="${isSelected}"><span class="bfm-font-option__main"><span class="bfm-font-option__label"${previewData}>${escapeHtml(label)}</span>${weightNote ? `<small class="bfm-font-option__weights">${escapeHtml(weightNote)}</small>` : ""}</span><span class="bfm-font-option__selection"><span class="bfm-font-option__order">${isSelected ? selectedIndex + 1 : ""}</span><span class="bfm-font-option__check" aria-hidden="true">${isSelected ? "✓" : ""}</span></span></button>`;
-    }
-
-    private systemFontOptionsHtml(target: FontTarget, secondary: boolean, selected: FontChoice[], start: number, end: number): string {
-        return this.systemFontGroups().slice(start, end).map((group) => this.fontOptionHtml(target, secondary, selected, `system:${group.preferred.index}`, group.displayName, {family: group.family, weight: group.preferred.font.weight, searchText: group.searchText, weightCount: group.fonts.length})).join("");
-    }
-
-    private fontOptionsHtml(target: FontTarget, secondary: boolean, selected: FontChoice[], initialSystemCount: number): string {
-        const followLabel = HEADING_TARGETS.includes(target as typeof HEADING_TARGETS[number]) ? this.i18n.followDocument : `${this.i18n.followSiyuan}（${this.baselineDisplayName(target)}）`;
-        const imported = groupImportedFonts(this.state.fonts).map((group) => {
-            const font = this.preferredImportedFont(group.fonts);
-            return this.fontOptionHtml(target, secondary, selected, `imported:${font.id}`, group.familyName, {importedId: font.id, weight: startingWeight(font),weightCount: group.fonts.length, variableWeight: Boolean(font.variationAxes?.wght)});
-        }).join("");
-        const system = this.systemFontOptionsHtml(target, secondary, selected, 0, initialSystemCount);
-        const siyuanDefault = this.fontOptionHtml(target, secondary, selected, "default", followLabel);
-        const group = (label: string, content: string) => content ? `<section class="bfm-font-group"><small>${label}</small>${content}</section>` : "";
-        const systemGroup = this.systemFontGroups().length ? `<section class="bfm-font-group" data-system-font-group><small>${this.i18n.systemFonts}</small>${system}</section>` : "";
-        return `${group(this.i18n.defaultFonts, siyuanDefault)}${group(this.i18n.importedFonts, imported)}${systemGroup}`;
-    }
-
     private populateFontMenu(menu: HTMLElement): void {
-        if (menu.dataset.populated === "true") return;
         const target = menu.dataset.target as FontTarget;
-        const secondary = menu.dataset.secondary === "true";
-        const options = menu.querySelector<HTMLElement>(".bfm-font-menu__options");
-        if (!options) return;
-        const selected = this.settingsFor(target, secondary).fonts;
-        const chunkSize = 64;
-        options.innerHTML = this.fontOptionsHtml(target, secondary, selected, chunkSize);
-        menu.dataset.populated = "true";
-        this.observeFontPreviews(menu, options);
-        const input = menu.querySelector<HTMLInputElement>("input[data-role='font-search']");
-        if (input?.value) this.filterFontOptions(menu.closest<HTMLElement>(".bfm-manager") || menu, target, input.value);
-        let offset = chunkSize;
-        const systemFontCount = this.systemFontGroups().length;
-        const appendChunk = () => {
-            if (menu.dataset.populated !== "true" || !menu.isConnected || offset >= systemFontCount) return;
-            const systemGroup = options.querySelector<HTMLElement>("[data-system-font-group]");
-            if (!systemGroup) return;
-            const end = Math.min(systemFontCount, offset + chunkSize);
-            systemGroup.insertAdjacentHTML("beforeend", this.systemFontOptionsHtml(target, secondary, selected, offset, end));
-            offset = end;
+        const selected = this.settingsFor(target, menu.dataset.secondary === "true").fonts;
+        const order = new Map<string, number>();
+        selected.forEach((choice, index) => {
+            const key = this.fontChoiceKey(choice);
+            if (!order.has(key)) order.set(key, index + 1);
+        });
+        const groups = fontMenuGroups(this.followLabel(target), this.importedGroups, this.systemGroups);
+        const options = menu.querySelector<HTMLElement>(".bfm-font-menu__options")!;
+        const input = menu.querySelector("input")!;
+        const render = () => {
+            this.fontPreviewObservers.get(menu)?.disconnect();
+            options.innerHTML = fontMenuHtml(groups, order, input.value, this.i18n);
+            options.scrollTop = 0;
             this.observeFontPreviews(menu, options);
-            if (input?.value) this.filterFontOptions(menu.closest<HTMLElement>(".bfm-manager") || menu, target, input.value);
-            if (offset < systemFontCount) requestAnimationFrame(appendChunk);
         };
-        if (offset < systemFontCount) requestAnimationFrame(appendChunk);
+        menu.parentElement!.querySelector("button")!.setAttribute("aria-expanded", "true");
+        positionFontMenu(menu);
+        input.oninput = render;
+        render();
     }
 
     private closeFontMenu(menu: HTMLElement): void {
         menu.hidden = true;
+        menu.parentElement!.querySelector("button")!.setAttribute("aria-expanded", "false");
+        menu.querySelector("input")!.oninput = null;
         this.fontPreviewObservers.get(menu)?.disconnect();
         this.fontPreviewObservers.delete(menu);
-        const options = menu.querySelector<HTMLElement>(".bfm-font-menu__options");
-        if (options) options.replaceChildren();
-        delete menu.dataset.populated;
+        menu.querySelector(".bfm-font-menu__options")?.replaceChildren();
     }
 
     private observeFontPreviews(menu: HTMLElement, options: HTMLElement): void {
-        const previews = options.querySelectorAll<HTMLElement>("[data-preview-font-id]:not([data-preview-observed]), [data-preview-family]:not([data-preview-observed])");
+        const previews = options.querySelectorAll<HTMLElement>("[data-preview-font-id], [data-preview-family]");
         if (!("IntersectionObserver" in window)) {
-            this.applyFontPreviews(options);
+            previews.forEach(element => this.applyFontPreview(element));
             return;
         }
         let observer = this.fontPreviewObservers.get(menu);
         if (!observer) observer = new IntersectionObserver((entries) => {
             for (const entry of entries) {
                 const element = entry.target as HTMLElement;
+                if (!element.isConnected) continue;
                 if (!entry.isIntersecting) {
                     element.style.removeProperty("font-family");
                     element.style.removeProperty("font-weight");
@@ -1613,7 +1649,6 @@ export default class SiYuanFontStudio extends Plugin {
             }
         }, {root: options, rootMargin: "60px 0px"});
         previews.forEach((element) => {
-            element.dataset.previewObserved = "true";
             observer.observe(element);
         });
         this.fontPreviewObservers.set(menu, observer);
@@ -1622,21 +1657,6 @@ export default class SiYuanFontStudio extends Plugin {
     private disconnectFontPreviewObservers(): void {
         this.fontPreviewObservers.forEach((observer) => observer.disconnect());
         this.fontPreviewObservers.clear();
-    }
-
-    private filterFontOptions(root: HTMLElement, target: FontTarget, query: string): void {
-        const input = root.querySelector<HTMLInputElement>(`input[data-role="font-search"][data-target="${target}"]:focus`)
-            || root.querySelector<HTMLInputElement>(`input[data-role="font-search"][data-target="${target}"]`);
-        const secondary = input?.dataset.secondary === "true";
-        const menu = root.querySelector<HTMLElement>(`[data-font-menu="${target}-${secondary}"]`);
-        if (!menu) return;
-        const normalized = query.trim().toLocaleLowerCase();
-        menu.querySelectorAll<HTMLButtonElement>("[data-font-value]").forEach((option) => {
-            option.hidden = Boolean(normalized) && !option.dataset.searchText?.includes(normalized);
-        });
-        menu.querySelectorAll<HTMLElement>(".bfm-font-group").forEach((group) => {
-            group.hidden = Array.from(group.querySelectorAll<HTMLButtonElement>("[data-font-value]")).every((option) => option.hidden);
-        });
     }
 
     private baselineDisplayName(target: FontTarget): string {
@@ -1663,8 +1683,8 @@ export default class SiYuanFontStudio extends Plugin {
 
     private libraryHtml(): string {
         if (!this.state.fonts.length) return `<div class="bfm-empty">${this.i18n.noFonts}</div>`;
-        return groupImportedFonts(this.state.fonts).map((group) => {
-            const preferredFont = group.fonts.find((font) => (font.fontWeight || 400) === 400) || group.fonts[0];
+        return this.importedGroups.map((group) => {
+            const preferredFont = preferredImportedFont(group.fonts);
             const selectedId = this.selectedLibraryVariants.get(group.key);
             const selectedFont = group.fonts.find((font) => font.id === selectedId) || preferredFont;
             const status = this.fontLoader.statuses.get(selectedFont.id);
@@ -1679,11 +1699,11 @@ export default class SiYuanFontStudio extends Plugin {
             const previewWeight = startingWeight(selectedFont) ?? 400;
             const selector = variableAxis
                 ? `<div class="bfm-stack__weight bfm-stack__weight--variable bfm-font__variable-weight"><input type="range" min="${variableAxis.min}" max="${variableAxis.max}" step="1" value="${previewWeight}" data-library-variable-weight="${escapeHtml(selectedFont.id)}" aria-label="${escapeHtml(variableAxis.name)}"><input class="b3-text-field" type="number" min="${variableAxis.min}" max="${variableAxis.max}" step="1" value="${previewWeight}" data-library-variable-weight-number="${escapeHtml(selectedFont.id)}" aria-label="${escapeHtml(variableAxis.name)}"></div>`
-                : `<select class="b3-select bfm-font__variant-picker" data-library-variant="${escapeHtml(group.key)}" aria-label="${escapeHtml(this.i18n.fontWeightsCount.replace("${count}", String(group.fonts.length)))}" ${group.fonts.length === 1 ? "disabled" : ""}>${group.fonts.map((font) => {
+                : `<select class="b3-select bfm-font__variant-picker" data-library-variant="${escapeHtml(group.key)}" aria-label="${escapeHtml(this.i18n.fontVariantsCount.replace("${count}", String(group.fonts.length)))}" ${group.fonts.length === 1 ? "disabled" : ""}>${group.fonts.map((font) => {
                     const optionLabel = `${font.fontStyle || fontWeightName(font.fontWeight || 400)} · ${font.fontWeight || 400}`;
                     return `<option value="${escapeHtml(font.id)}" ${font.id === selectedFont.id ? "selected" : ""}>${escapeHtml(optionLabel)}</option>`;
                 }).join("")}</select>`;
-            return `<article class="bfm-font ${status?.error ? "bfm-font--error" : ""}" draggable="false" data-library-group="${selectedFont.id}">
+            return `<article class="bfm-font ${status?.error ? "bfm-font--error" : ""}" draggable="false" data-library-group="${escapeHtml(selectedFont.id)}">
   <span class="bfm-drag bfm-font__handle" draggable="true" title="${this.i18n.dragToSort}">⠿</span>
   <div class="bfm-font__name"><strong data-preview-font-id="${escapeHtml(selectedFont.id)}" data-preview-weight="${previewWeight}">${escapeHtml(group.familyName)}</strong>${selector}</div>
   <div class="bfm-font__column-resizer" data-library-column-resizer draggable="false" role="separator" aria-orientation="vertical" aria-label="${escapeHtml(this.i18n.resizeFontColumns)}" title="${escapeHtml(this.i18n.resizeFontColumns)}"></div>
@@ -1691,13 +1711,9 @@ export default class SiYuanFontStudio extends Plugin {
     <div class="bfm-font__selected"><strong>${escapeHtml(selectedFont.displayName)}</strong><span title="${escapeHtml(metadata)}">${escapeHtml(metadata)}</span></div>
     ${coverageTags ? `<div class="bfm-font__tags">${coverageTags}</div>` : ""}
   </div>
-  <button type="button" class="bfm-font__delete" data-delete="${selectedFont.id}" aria-label="${escapeHtml(this.i18n.delete)}" title="${escapeHtml(this.i18n.delete)}"><svg><use xlink:href="#iconTrashcan"></use></svg></button>
+  <button type="button" class="bfm-font__delete" data-delete="${escapeHtml(selectedFont.id)}" aria-label="${escapeHtml(this.i18n.delete)}" title="${escapeHtml(this.i18n.delete)}"><svg><use xlink:href="#iconTrashcan"></use></svg></button>
 </article>`;
         }).join("");
-    }
-
-    private applyFontPreviews(root: HTMLElement): void {
-        root.querySelectorAll<HTMLElement>("[data-preview-font-id], [data-preview-family]").forEach((element) => this.applyFontPreview(element));
     }
 
     private applyFontPreview(element: HTMLElement): void {
@@ -1791,7 +1807,9 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private async resetFont(target: FontTarget, secondary: boolean): Promise<void> {
-        this.settingsFor(target, secondary).fonts = [];
+        const pane = this.settingsFor(target, secondary);
+        pane.fonts = [];
+        delete pane.useThemeWeight;
         this.applySettings();
         await this.persist();
         this.renderManager();
@@ -1799,6 +1817,7 @@ export default class SiYuanFontStudio extends Plugin {
 
     private async resetSize(target: FontTarget, secondary: boolean): Promise<void> {
         this.settingsFor(target, secondary).size = null;
+        this.headingDefaults.clear();
         if (target === "content") {
             this.appliedEditorFontSize = null;
             editorFontSizeAPI()?.(SIYUAN_EDITOR_FONT_SIZE, {notify: false});
@@ -1867,7 +1886,7 @@ export default class SiYuanFontStudio extends Plugin {
             item.addEventListener("drop", (event) => {
                 event.preventDefault();
                 const destinationId = item.dataset.libraryGroup || "";
-                const groups = groupImportedFonts(this.state.fonts);
+                const groups = [...this.importedGroups];
                 const from = groups.findIndex((group) => group.fonts.some((font) => font.id === sourceId));
                 const to = groups.findIndex((group) => group.fonts.some((font) => font.id === destinationId));
                 if (from < 0 || to < 0 || from === to) return;
@@ -1962,7 +1981,7 @@ export default class SiYuanFontStudio extends Plugin {
                     importedAt: new Date().toISOString(),
                     ...metadata,
                 };
-                const testFace = new FontFace(`BFM_VALIDATE_${font.id}`, buffer.slice(0));
+                const testFace = new FontFace(`BFM_VALIDATE_${font.id}`, buffer);
                 await testFace.load();
                 await writeFontFile(font, file, this.app.appId);
                 try {
@@ -1988,7 +2007,7 @@ export default class SiYuanFontStudio extends Plugin {
     private confirmDelete(id: string): void {
         const font = this.state.fonts.find((item) => item.id === id);
         if (!font) return;
-        confirm(this.i18n.delete, this.i18n.confirmDelete.replace("${name}", font.displayName), () => void this.deleteFonts([font]));
+        confirm(this.i18n.delete, this.i18n.confirmDelete.replace("${name}", () => escapeHtml(font.displayName)), () => void this.deleteFonts([font]));
     }
 
     private confirmDeleteAll(): void {
@@ -1999,7 +2018,7 @@ export default class SiYuanFontStudio extends Plugin {
 
     private async deleteFonts(fonts: ImportedFont[]): Promise<void> {
         const previous = this.state;
-        this.state = fonts.reduce((state, font) => removeFontFromState(state, font.id), this.state);
+        this.state = removeFontsFromState(this.state, new Set(fonts.map(font => font.id)));
         // Invalidate in-flight loads before awaiting storage operations.
         fonts.forEach((font) => this.fontLoader.remove(font.id));
         try {
@@ -2046,10 +2065,6 @@ function isSiyuanStyleMutation(record: MutationRecord): boolean {
     return Array.from(record.addedNodes).some((node) => node instanceof Element && node.id === "siyuanStyle");
 }
 
-function escapeHtml(value: string): string {
-    return value.replace(/[&<>"]/g, (character) => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"})[character]!);
-}
-
 function formatFileSize(bytes: number): string {
     if (bytes < 1024) return `${bytes} B`;
     if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(bytes < 10 * 1024 ? 1 : 0)} KB`;
@@ -2071,11 +2086,7 @@ function downloadFile(blob: Blob, filename: string): void {
     window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-function startingWeight(font: ImportedFont): number | undefined {
-    const axis = font.variationAxes?.wght;
-    if (!axis) return font.fontWeight;
-    return Math.min(axis.max, Math.max(axis.min, font.defaultWeight ?? axis.default));
-}
+
 
 // petal has no API to raise a window; SiYuan's main process handles these commands.
 function electronCommand(cmd: string): void {

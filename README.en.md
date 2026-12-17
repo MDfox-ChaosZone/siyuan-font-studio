@@ -4,35 +4,33 @@
 
 ## Features
 
-| Element | Font | Size | Scope |
-| --- | :---: | :---: | --- |
-| Interface | ✅ | ✅ | Menus, settings, the document tree, sidebars and other UI |
-| Editor | ✅ | ✅ | Document content in the editor |
-| Headings | ✅ | ✅ | H1–H6 can be set separately |
-| Code | ✅ | ✅ | Inline code and code blocks, which can be set separately |
-| Formulas | ✅ | ✅ | Inline formulas and formula blocks, which can be set separately |
-| Graphs | ✅ | ❌ | Document graphs and the global graph |
-| Mind maps | ✅ | ✅ | Mind map blocks |
-| Mermaid | ✅ | Partial | Some diagram elements use fixed sizes |
-| Emoji | ✅ | ❌ | Emoji in the document tree, the editor and elsewhere |
+| Element | Font | Weight | Size |
+| --- | :---: | :---: | :---: |
+| Interface and editor | ✅ | ✅ | ✅ |
+| Headings (H1–H6) | ✅ | ✅ | ✅ |
+| Inline code and code blocks | ✅ | ✅ | ✅ |
+| Inline and block formulas | ✅ | ✅ | ✅ |
+| Mind maps | ✅ | ✅ | ✅ |
+| Mermaid | ✅ | ✅ | Partial |
+| Graphs | ✅ | ✅ | ❌ |
+| Emoji | ✅ | ❌ | ❌ |
 
-- Select several fonts; later fonts fill in characters the earlier ones lack.
-- Save your settings as presets, and import or export them to switch quickly or use them on other devices.
-
-## Additional notes
-
+- Select multiple fonts to fill in missing characters.
+- Import fonts, save presets and switch between them. Exports can include font files. Check font licenses before sharing.
 - For personal use, the smaller WOFF2 font format is recommended to reduce memory and storage usage.
   - TTF/OTF fonts can be converted with [CloudConvert](https://cloudconvert.com/ttf-to-woff2) or my [FontConvert](https://github.com/MDfox-ChaosZone/Font-Converter) tool.
   - When distributing fonts, use the original font files to comply with any restrictions in their licenses.
 
 ## Changelog
 
-- **v2.0.1**: Fixed font selection menus being clipped by settings groups in Neo and other themes, leaving the monospace and formula font lists only partially visible.
-
-- **v2.0.0**: The plugin is feature-complete. I'm not using SiYuan for now, but I'll keep maintaining this plugin. Please open an [issue](https://github.com/MDfox-ChaosZone/siyuan-font-studio/issues) if you run into problems.
+- **v3.0.0**: Added font weight controls.
 
 <details>
 <summary>Earlier entries</summary>
+
+- **v2.0.1**: Fixed font selection menus being clipped by settings groups in Neo and other themes, leaving the monospace and formula font lists only partially visible.
+
+- **v2.0.0**: The plugin is feature-complete. I'm not using SiYuan for now, but I'll keep maintaining this plugin. Please open an [issue](https://github.com/MDfox-ChaosZone/siyuan-font-studio/issues) if you run into problems.
 
 - **v2.0.0 changes in detail**:
   - Settings wording now matches SiYuan, for example “Document font” is now “Editor font”.
@@ -72,5 +70,3 @@ Any sponsorship is also greatly appreciated!
 | WeChat Pay | Alipay | USDT (Aptos) |
 | :---: | :---: | :---: |
 | <img src="assets/donate/Wechat-pay.webp" alt="WeChat Pay QR code" width="200"> | <img src="assets/donate/Alipay.jpg" alt="Alipay QR code" width="200"> | <img src="assets/donate/USDT-APTOS.jpg" alt="USDT deposit QR code on Aptos" width="200"> |
-
-USDT (Aptos) address: `0xb3ba1611884cc1c2d2d970d081f6c24089d363817a772bddab52a0a278c6ffef`

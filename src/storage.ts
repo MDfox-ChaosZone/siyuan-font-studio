@@ -6,6 +6,9 @@ export const FONT_STORAGE_ROOT = `${PLUGIN_STORAGE_ROOT}/fonts`;
 type StoredFont = Pick<ImportedFont, "storageName">;
 
 function fontPath(font: StoredFont): string {
+    if (!font.storageName.trim() || /[\\/:\x00-\x1f]|[. ]$/.test(font.storageName)) {
+        throw new Error("Invalid font storage name");
+    }
     return `${FONT_STORAGE_ROOT}/${font.storageName}`;
 }
 

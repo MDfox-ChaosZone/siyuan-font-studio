@@ -1,12 +1,16 @@
+import {headingPane} from "./weight-controls";
 import {EMOJI_UNICODE_RANGE, emojiRuntimeFamily, extractFontMetadata, FONT_METADATA_VERSION, nameWithoutExtension, runtimeFamily} from "./font-utils";
 import {readFontFile} from "./storage";
-import {FontRuntimeStatus, FontTarget, ImportedFont, PluginState} from "./types";
+import {FontRuntimeStatus, FontTarget, isHeading, ImportedFont, PluginState} from "./types";
 
 // Secondary settings are dormant until code/formula settings are separated.
 export function selectedFontRequests(state: PluginState): Array<{id: string; emoji: boolean}> {
     const requests = new Map<string, {id: string; emoji: boolean}>();
     for (const [target, settings] of Object.entries(state.targets) as [FontTarget, PluginState["targets"][FontTarget]][]) {
         const choices = [...settings.fonts, ...(settings.decoupled ? settings.secondary?.fonts || [] : [])];
+        if (isHeading(target) && settings.defaultFontWeight !== undefined && state.targets.content.fonts[0]?.kind === "imported") {
+            choices.push(...headingPane(settings, state.targets.content, state.fonts).fonts);
+        }
         for (const choice of choices) {
             if (choice.kind === "imported") requests.set(`${target === "emoji" ? "emoji" : "normal"}:${choice.id}`, {id: choice.id, emoji: target === "emoji"});
         }
@@ -20,11 +24,12 @@ interface FontSource {
 }
 
 export class FontLoader {
+    readonly urls = new Map<string, string>();
     readonly faces = new Map<string, FontFace>();
     readonly emojiFaces = new Map<string, FontFace>();
     /** Bold/italic faces keyed by `${primaryId}>${companionId}`. */
     private companionFaces = new Map<string, FontFace>();
-    private pendingCompanions = new Set<string>();
+    private pendingCompanions = new Map<string, FontSource>();
     readonly statuses = new Map<string, FontRuntimeStatus>();
     private emojiStatuses = new Map<string, FontRuntimeStatus>();
     private pending = new Map<string, Promise<boolean>>();
@@ -57,20 +62,21 @@ export class FontLoader {
         await Promise.all(companions.map(async (companion) => {
             const key = `${primary.id}>${companion.id}`;
             if (this.disposed || this.companionFaces.has(key) || this.pendingCompanions.has(key)) return;
-            this.pendingCompanions.add(key);
             const source = this.acquireSource(companion);
+            this.pendingCompanions.set(key, source);
+            const current = () => !this.disposed && this.sources.get(companion.id) === source && this.pendingCompanions.get(key) === source;
             try {
                 const buffer = await source.promise;
-                if (this.disposed || this.sources.get(companion.id) !== source || !this.pendingCompanions.has(key)) return;
+                if (!current()) return;
                 const face = new FontFace(runtimeFamily(primary.id), buffer, faceDescriptors(companion));
                 await face.load();
-                if (this.disposed || !this.pendingCompanions.has(key)) return;
+                if (!current()) return;
                 document.fonts.add(face);
                 this.companionFaces.set(key, face);
             } catch {
                 // A missing companion only means the browser keeps synthesizing that style.
             } finally {
-                this.pendingCompanions.delete(key);
+                if (this.pendingCompanions.get(key) === source) this.pendingCompanions.delete(key);
                 this.releaseSource(companion, source);
             }
         }));
@@ -117,6 +123,7 @@ export class FontLoader {
                 : faceDescriptors(font));
             await face.load();
             if (!current()) return false;
+            if (!emoji) this.urls.set(font.id, URL.createObjectURL(new Blob([buffer])));
             document.fonts.add(face);
             (emoji ? this.emojiFaces : this.faces).set(font.id, face);
             statuses.set(font.id, {loaded: true});
@@ -127,22 +134,38 @@ export class FontLoader {
         return true;
     }
 
-    remove(id: string): void {
-        this.sources.delete(id);
-        for (const faces of [this.faces, this.emojiFaces]) {
-            const face = faces.get(id);
-            if (face) document.fonts.delete(face);
-            faces.delete(id);
+    // Previewing a large library must not keep every face and Blob alive after closing.
+    releasePreviews(state: PluginState): void {
+        const selected = new Set(selectedFontRequests(state).filter(request => !request.emoji).map(request => request.id));
+        for (const id of this.faces.keys()) {
+            if (!selected.has(id)) this.releaseNormalFace(id);
         }
+    }
+
+    private releaseNormalFace(id: string): void {
+        const url = this.urls.get(id);
+        if (url) URL.revokeObjectURL(url);
+        this.urls.delete(id);
+        const face = this.faces.get(id);
+        if (face) document.fonts.delete(face);
+        this.faces.delete(id);
+        this.statuses.delete(id);
+    }
+
+    remove(id: string): void {
+        this.releaseNormalFace(id);
+        this.sources.delete(id);
+        const emoji = this.emojiFaces.get(id);
+        if (emoji) document.fonts.delete(emoji);
+        this.emojiFaces.delete(id);
         for (const [key, face] of this.companionFaces) {
             if (!key.split(">").includes(id)) continue;
             document.fonts.delete(face);
             this.companionFaces.delete(key);
         }
-        for (const key of this.pendingCompanions) if (key.split(">").includes(id)) this.pendingCompanions.delete(key);
+        for (const key of this.pendingCompanions.keys()) if (key.split(">").includes(id)) this.pendingCompanions.delete(key);
         this.pending.delete(`normal:${id}`);
         this.pending.delete(`emoji:${id}`);
-        this.statuses.delete(id);
         this.emojiStatuses.delete(id);
     }
 

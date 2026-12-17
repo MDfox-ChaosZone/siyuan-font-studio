@@ -48,7 +48,7 @@ describe("optional font features", () => {
         new StyleManager().apply(state, new Set());
         const vars = rootVars(style.textContent);
         expect(vars.get("--b3-font-family")).toContain("Arial");
-        expect(style.textContent).toContain('span[data-type~="code"] { font-weight: 700');
+        expect(style.textContent).toMatch(/span\[data-type~="code"\][^{]*\{ font-weight: 700 !important; \}/);
         expect(vars.has("--b3-font-family-graph")).toBe(graph);
         expect(vars.has("--bfm-font-weight-graph")).toBe(graph);
         expect(style.textContent.includes(".mindmap-view")).toBe(mindmap);

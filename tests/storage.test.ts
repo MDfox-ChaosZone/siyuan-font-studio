@@ -42,6 +42,15 @@ describe("font storage API", () => {
         expect((init.body as FormData).get("app")).toBe("app-123");
     });
 
+    it.each(["", "..", "sub/other.ttf", "..\\other.ttf", "C:other.ttf", "file.ttf."])("blocks invalid storage names before kernel requests: %s", async storageName => {
+        const request = vi.fn();
+        vi.stubGlobal("fetch", request);
+        await expect(readFontFile({storageName})).rejects.toThrow("Invalid font storage name");
+        await expect(deleteFontFile({storageName}, "test")).rejects.toThrow("Invalid font storage name");
+        await expect(writeFontFile({storageName}, new File([], "demo.ttf"))).rejects.toThrow("Invalid font storage name");
+        expect(request).not.toHaveBeenCalled();
+    });
+
     it("returns binary font data", async () => {
         vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(new Uint8Array([1, 2, 3]), {headers: {"content-type": "font/woff2"}})));
         expect(Array.from(new Uint8Array(await readFontFile(font)))).toEqual([1, 2, 3]);
