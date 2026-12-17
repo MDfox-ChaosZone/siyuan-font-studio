@@ -1,5 +1,9 @@
 export const HEADING_TARGETS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
 export type HeadingTarget = typeof HEADING_TARGETS[number];
+
+export function isHeading(target: FontTarget): target is HeadingTarget {
+    return HEADING_TARGETS.includes(target as HeadingTarget);
+}
 export type BaseFontTarget = "ui" | "content" | "mono" | "graph" | "emoji" | "math" | "mermaid" | "mindmap";
 
 export type FontTarget = BaseFontTarget | HeadingTarget;
@@ -54,10 +58,13 @@ export type FontChoice =
 export interface TargetSettings {
     fonts: FontChoice[];
     size: number | null;
+    defaultFontWeight?: number;
+    useThemeWeight?: true;
     decoupled?: boolean;
     secondary?: {
         fonts: FontChoice[];
         size: number | null;
+        defaultFontWeight?: number;
     };
 }
 

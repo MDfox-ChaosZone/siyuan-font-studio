@@ -1,6 +1,6 @@
 import {describe, expect, it} from "vitest";
 import {strFromU8, unzipSync} from "fflate";
-import {activatePreset, clampLibraryPreviewWidth, clampSize, cloneTargets, parseState, removeFontFromState, syncActivePreset} from "../src/state";
+import {activatePreset, clampLibraryPreviewWidth, clampSize, cloneTargets, parseState, removeFontsFromState, syncActivePreset} from "../src/state";
 import {companionFonts, detectFontCoverage, emojiRuntimeFamily, extractFontMetadata, familyForChoice, familyForChoices, extensionOf, fontWeightName, groupImportedFonts, groupSystemFonts, hasDuplicateHash, localizedFamilyName, nameWithoutExtension, quoteFamily, runtimeFamily, weightForChoices} from "../src/font-utils";
 import {mergeMermaidConfig, mermaidOverrides} from "../src/mermaid";
 import {applyGraphCanvasFontWeight} from "../src/graph-font";
@@ -35,6 +35,18 @@ describe("state parsing", () => {
         expect(parseState({version: 3, fonts: [], targets: {}}).targets.graph).toEqual({fonts: [], size: null});
     });
 
+    it("round trips independent default-face weights in presets", () => {
+        const state = parseState(null);
+        const preset = state.presets[0];
+        preset.name = "Reading";
+        preset.targets.content.defaultFontWeight = 450;
+        preset.targets.math.decoupled = true;
+        preset.targets.math.defaultFontWeight = 380;
+        preset.targets.math.secondary!.defaultFontWeight = 610;
+        const restored = parsePresetConfig(JSON.parse(serializePreset(preset, [])), []).targets;
+        expect(restored).toEqual(preset.targets);
+    });
+
     it("drops dangling imported assignments", () => {
         const state = parseState({version: 3, fonts: [], targets: {ui: {fonts: [{kind: "imported", id: "missing"}], size: 15}}});
         expect(state.targets.ui.fonts).toEqual([]);
@@ -65,7 +77,7 @@ describe("state parsing", () => {
                 mono: {fonts: [{kind: "imported", id: font.id}], size: 13},
             },
         });
-        const next = removeFontFromState(state, font.id);
+        const next = removeFontsFromState(state, new Set([font.id]));
         expect(next.fonts).toEqual([]);
         expect(next.targets.ui.fonts).toEqual([]);
         expect(next.targets.mono.fonts).toEqual([]);
@@ -87,10 +99,23 @@ describe("state parsing", () => {
         expect(state.presets[0].targets.ui.size).toBe(14);
     });
 
+    it("removes several fonts in one pass without touching the rollback snapshot", () => {
+        const state = parseState({version: 3, fonts: [font, {...font, id: "b"}, {...font, id: "c"}], targets: {
+            mono: {fonts: [{kind: "imported", id: "b"}, {kind: "imported", id: "c"}],
+                secondary: {fonts: [{kind: "imported", id: font.id}]}},
+        }});
+        const next = removeFontsFromState(state, new Set([font.id, "b"]));
+        expect(next.fonts.map(item => item.id)).toEqual(["c"]);
+        expect(next.targets.mono.fonts).toEqual([{kind: "imported", id: "c"}]);
+        expect(next.presets[0].targets.mono.secondary!.fonts).toEqual([]);
+        expect(state.targets.mono.secondary!.fonts).toHaveLength(1);
+        expect(state.fonts).toHaveLength(3);
+    });
+
     it("removes a deleted font from every preset", () => {
         const state = parseState({version: 3, fonts: [font], targets: {ui: {fonts: [{kind: "imported", id: font.id}], size: 14}}});
         state.presets.push({id: "second", name: "Second", targets: cloneTargets(state.targets)});
-        const next = removeFontFromState(state, font.id);
+        const next = removeFontsFromState(state, new Set([font.id]));
 
         expect(next.presets.every((preset) => preset.targets.ui.fonts.length === 0)).toBe(true);
     });
@@ -183,7 +208,7 @@ describe("preset transfer", () => {
 
         expect(container.bundledFonts).toHaveLength(1);
         expect(Array.from(container.bundledFonts[0].data)).toEqual([1, 2, 3]);
-        expect(importedFontIdsInTargets(preset.targets)).toEqual(new Set([font.id]));
+        expect(importedFontIdsInTargets(preset.targets, state.fonts)).toEqual(new Set([font.id]));
     });
 
     it("preserves variable font weights in packages", async () => {

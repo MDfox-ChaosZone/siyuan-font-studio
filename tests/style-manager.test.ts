@@ -14,6 +14,100 @@ const ORIGINAL_STACKS = {
 };
 
 describe("font target isolation", () => {
+    it("keeps the theme's bold styling independent of a single imported face's simulated weight", () => {
+        const style = stubStyleDocument();
+        const manager = new StyleManager();
+        const state = structuredClone(DEFAULT_STATE);
+        const font: ImportedFont = {
+            id: "regular", displayName: "Single", originalName: "Single.woff2", storageName: "Single.woff2",
+            extension: "woff2", sha256: "test", size: 100, importedAt: "", fontWeight: 400,
+        };
+        state.fonts = [font];
+        const choice = {kind: "imported" as const, id: font.id, weight: 400};
+        state.targets.content.fonts = [choice];
+        for (const weight of [400, 500, 600, 699, 700, 699, 400]) {
+            choice.weight = weight;
+            manager.apply(state, new Set([font.id]));
+            if (weight === 400 || weight === 700) {
+                expect(style.textContent).toContain(`.protyle-title { font-weight: ${weight}; }`);
+                expect(style.textContent).not.toContain("-webkit-text-stroke-width");
+                continue;
+            }
+            expect(style.textContent).toContain(".protyle-title { font-weight: 400 !important; -webkit-text-stroke-width: 0.");
+            expect(style.textContent).toContain(':where(strong, b, [data-type~="strong"]) { -webkit-text-stroke-width: 0; }');
+            expect(style.textContent).not.toMatch(/\[data-type~="strong"\][^{]*\{[^}]*font-weight:/);
+        }
+    });
+
+    it("excludes bold code from synthetic weight rules without excluding it from size rules", () => {
+        const style = stubStyleDocument();
+        const state = structuredClone(DEFAULT_STATE);
+        const face = {family: "Single", displayName: "Single", weight: 400};
+        state.targets.mono = {fonts: [{kind: "system", ...face, weight: 600}], size: 17};
+        new StyleManager().apply(state, new Set(), new Set(), {systemFonts: [face]});
+        const weightRules = style.textContent.split("\n").filter(line => line.includes('span[data-type~="code"]') && line.includes("font-weight:"));
+        expect(weightRules).toHaveLength(2);
+        for (const rule of weightRules) expect(rule).toContain(':not(:where(strong, b, [data-type~="strong"])');
+        expect(style.textContent).toContain('span[data-type~="code"] { font-size: 17px !important; }');
+    });
+
+    it("keeps each intermediate step distinct and lets the browser render both endpoints without canvas access", () => {
+        const style = stubStyleDocument();
+        const manager = new StyleManager();
+        const state = structuredClone(DEFAULT_STATE);
+        const systemFonts = [{family: "Single", displayName: "Single", weight: 400}];
+        const choice = {kind: "system" as const, ...systemFonts[0]};
+        state.targets.ui.fonts = [choice];
+        let previous = 0;
+        for (let weight = 401; weight < 700; weight++) {
+            choice.weight = weight;
+            manager.apply(state, new Set(), new Set(), {systemFonts});
+            const width = Number(style.textContent.match(/font-weight: 400 !important; -webkit-text-stroke-width: ([\d.]+)em;/)?.[1]);
+            expect(width).toBeGreaterThan(previous);
+            previous = width;
+        }
+        expect(previous).toBeCloseTo(0.035 * 299 / 300, 6);
+        for (const weight of [700, 400]) {
+            choice.weight = weight;
+            manager.apply(state, new Set(), new Set(), {systemFonts});
+            expect(style.textContent).toContain(`textarea { font-weight: ${weight}; }`);
+            expect(style.textContent).not.toContain("-webkit-text-stroke-width");
+        }
+    });
+
+    it("clears inherited outlines when the editor or a separate code block reaches native bold", () => {
+        const style = stubStyleDocument();
+        const state = structuredClone(DEFAULT_STATE);
+        const face = {family: "Single", displayName: "Single", weight: 400};
+        const pane = (weight: number) => ({fonts: [{kind: "system" as const, ...face, weight}], size: null});
+        state.targets.ui = pane(500);
+        state.targets.content = pane(700);
+        state.targets.mono = {...pane(600), decoupled: true, secondary: pane(700)};
+        new StyleManager().apply(state, new Set(), new Set(), {systemFonts: [face]});
+        expect(style.textContent).toContain(".protyle-title { font-weight: 700; }");
+        expect(style.textContent).toContain(".protyle-title { -webkit-text-stroke-width: 0; }");
+        expect(style.textContent).toMatch(/\.protyle-wysiwyg \.hljs,[^{]+\{ font-family: [^}]+; font-weight: 700 !important; }/);
+        expect(style.textContent).toMatch(/\.protyle-wysiwyg \.hljs,[^{]+\{ -webkit-text-stroke-width: 0; }/);
+        expect(style.textContent).not.toMatch(/font-weight: 700[^}]*stroke-width: 0\./);
+    });
+
+    it("applies independent weights to default body and math faces", () => {
+        const style = stubStyleDocument();
+        const state = structuredClone(DEFAULT_STATE);
+        state.targets.content.defaultFontWeight = 450;
+        state.targets.math.defaultFontWeight = 380;
+        state.targets.math.decoupled = true;
+        state.targets.math.secondary!.defaultFontWeight = 610;
+        const manager = new StyleManager();
+        manager.apply(state, new Set());
+        expect(style.textContent).toContain(".protyle-title { font-weight: 450;");
+        expect(style.textContent).toContain(".katex:not(.katex-display .katex) .mpunct { font-weight: 380");
+        expect(style.textContent).toContain(".katex-display .katex .mpunct { font-weight: 610");
+        delete state.targets.content.defaultFontWeight;
+        manager.apply(state, new Set());
+        expect(style.textContent).not.toContain("font-weight: 450");
+    });
+
     it("uses SiYuan's official font stacks when theme variables are not ready yet", () => {
         stubStyleDocument();
         const manager = new StyleManager();
@@ -231,9 +325,28 @@ describe("font target isolation", () => {
 
         expect(vars.get("--b3-font-weight-editor-code")).toBe("610");
         expect(vars.get("--bfm-font-weight-graph")).toBe("630");
-        expect(style.textContent).toContain('span[data-type~="code"] { font-weight: 610 !important; }');
+        expect(style.textContent).toMatch(/span\[data-type~="code"\][^{]*\{ font-weight: 610 !important; \}/);
         expect(style.textContent).toContain('[data-subtype="mermaid"] svg { font-weight: 640 !important; }');
         expect(style.textContent).toContain("font-weight: 620 !important;");
+    });
+
+    it("assigns separate fallback faces to the same variable font at different weights", () => {
+        const style = stubStyleDocument();
+        const state = structuredClone(DEFAULT_STATE);
+        const variable: ImportedFont = {id: "vf", displayName: "Variable", originalName: "vf.ttf", storageName: "vf.ttf",
+            extension: "ttf", size: 8, sha256: "vf", importedAt: "", fontWeight: 400,
+            variationAxes: {wght: {name: "Weight", min: 100, max: 900, default: 400}}};
+        state.fonts = [variable];
+        for (const [target, weight] of [["content", 650], ["ui", 150]] as const) {
+            state.targets[target].fonts = [{kind: "default"}, {kind: "imported", id: "vf", weight}];
+        }
+        new StyleManager().apply(state, new Set(["vf"]), new Set(), {fontUrls: new Map([["vf", "blob:test"]])});
+        const vars = rootVars(style.textContent);
+        expect(vars.get("--b3-font-family-editor")).toContain("BFM_Fallback_BFM_vf_650");
+        expect(vars.get("--b3-font-family")).toContain("BFM_Fallback_BFM_vf_150");
+        for (const weight of [150, 650]) {
+            expect(style.textContent).toContain(`font-variation-settings: "wght" ${weight};`);
+        }
     });
 
     it("applies a variable axis when a variable math font follows the SiYuan default", () => {

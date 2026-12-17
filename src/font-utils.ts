@@ -197,11 +197,11 @@ function importedFamilyName(font: ImportedFont): string {
     return (font.fontName || font.displayName).trim() || font.displayName;
 }
 
-function importedFamilyKey(font: ImportedFont): string {
+export function importedFamilyKey(font: ImportedFont): string {
     return importedFamilyName(font).normalize("NFC").toLocaleLowerCase();
 }
 
-const isItalicFont = (font: ImportedFont) => /italic|oblique/i.test(font.fontStyle || "");
+export const isItalicFont = (font: ImportedFont) => /italic|oblique/i.test(font.fontStyle || "");
 
 // Picks the imported bold and italic faces that belong with `primary`. They are
 // registered under the primary's runtime family so that bold and italic text
@@ -302,8 +302,25 @@ export function familyForChoice(choice: FontChoice, fonts: ImportedFont[], loade
     return quoteFamily(importedFamily(choice.id));
 }
 
+// Give a fallback its own face so the first family's CSS weight cannot select
+// another variant or overwrite a variable fallback's requested weight.
+export function fallbackAlias(choice: FontChoice, fonts: ImportedFont[]): string | null {
+    if (choice.kind === "default") return null;
+    if (choice.kind === "system") return `BFM_Fallback_system_${choice.family}_${choice.displayName}_${choice.weight}`;
+    const font = fonts.find(item => item.id === choice.id);
+    if (!font || (choice.weight === undefined && !font.variationAxes?.wght)) return null;
+    const axis = font.variationAxes?.wght;
+    const weight = axis ? Math.max(axis.min, Math.min(axis.max, choice.weight ?? axis.default)) : font.fontWeight ?? 400;
+    return `BFM_Fallback_${runtimeFamily(choice.id)}_${weight}`;
+}
+
 export function familyForChoices(choices: FontChoice[], fonts: ImportedFont[], loadedIds: Set<string>, importedFamily = runtimeFamily, defaultFamily: string | null = null): string | null {
-    const families = choices.map((choice) => familyForChoice(choice, fonts, loadedIds, importedFamily, defaultFamily)).filter((family): family is string => Boolean(family));
+    const families = choices.map((choice, index) => {
+        const family = familyForChoice(choice, fonts, loadedIds, importedFamily, defaultFamily);
+        if (!family || !index) return family;
+        const alias = fallbackAlias(choice, fonts);
+        return alias ? `${quoteFamily(alias)}, ${family}` : family;
+    }).filter((family): family is string => Boolean(family));
     return families.length ? families.join(", ") : null;
 }
 

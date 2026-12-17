@@ -1,5 +1,8 @@
-import {EMOJI_UNICODE_RANGE, emojiRuntimeFamily, familyForChoices, quoteFamily, runtimeFamily, variableWeightForChoices, weightForChoices} from "./font-utils";
-import {BaseFontTarget, FontChoice, FontTarget, HEADING_TARGETS, ImportedFont, PluginState} from "./types";
+import {headingPane, renderWeight, RenderWeight} from "./weight-controls";
+import {BoldStrokeCache} from "./bold-stroke";
+import {EMOJI_UNICODE_RANGE, emojiRuntimeFamily, fallbackAlias, familyForChoices, quoteFamily, runtimeFamily, variableWeightForChoices} from "./font-utils";
+import {BaseFontTarget, FontChoice, FontTarget, HEADING_TARGETS, ImportedFont, PluginState, SystemFont, TargetSettings} from "./types";
+import {mermaidOverrides, MERMAID_TEXT} from "./mermaid";
 import {mindmapOverrides} from "./mindmap";
 import {supportsGraphFonts, supportsMindmapFonts} from "./compatibility";
 
@@ -19,18 +22,24 @@ const ROOT_SELECTOR = ":root:root:root";
 // SiYuan's fixed editor line height (_typography.scss), also used by code blocks.
 const SIYUAN_LINE_HEIGHT = 1.625;
 const INLINE_CODE_SELECTORS = '.b3-typography code:not(.hljs), .protyle-wysiwyg span[data-type~="code"]';
+const BOLD_MARK = ':where(strong, b, [data-type~="strong"])';
+// A SiYuan span can carry both code and strong. Exclude it from weight rules only.
+const INLINE_CODE_WEIGHT_SELECTORS = `:is(${INLINE_CODE_SELECTORS}):not(${BOLD_MARK}, ${BOLD_MARK} *)`;
 const MONO_BLOCK_SELECTORS = '.b3-typography .hljs, .protyle-wysiwyg .hljs, .protyle-linenumber__rows, textarea[style*="--b3-font-family-code"], textarea[style*="--b3-font-family-editor-code"]';
 const CODE_BLOCK_SELECTORS = ".b3-typography .code-block, .protyle-wysiwyg .code-block";
 
 export interface ApplyOptions {
     /** Fallback for SiYuan builds without the editor font-size plugin API. */
     cssEditorFontSize?: boolean;
+    headingSize?: (target: FontTarget) => number;
+    systemFonts?: SystemFont[];
+    fontUrls?: ReadonlyMap<string, string>;
 }
 
 export class StyleManager {
     private baselineFamilies: Record<BaseFontTarget, string>;
 
-    constructor() {
+    constructor(private readonly boldStrokes = new BoldStrokeCache()) {
         document.getElementById(LEGACY_STYLE_ID)?.remove();
         this.baselineFamilies = this.readBaselineFamilies();
     }
@@ -89,15 +98,34 @@ export class StyleManager {
         const emoji = restrictedEmoji.family;
         const mathChoices = effectiveMathChoices(state.targets.math.fonts);
         const math = familyForChoices(mathChoices, state.fonts, loadedIds, runtimeFamily, this.baselineFamilies.math);
-        const weights = {
-            ui: weightForChoices(effectiveChoices(state.targets.ui.fonts), state.fonts),
-            content: weightForChoices(effectiveChoices(state.targets.content.fonts), state.fonts),
-            mono: weightForChoices(effectiveChoices(state.targets.mono.fonts), state.fonts),
-            graph: weightForChoices(effectiveChoices(state.targets.graph.fonts), state.fonts),
-            math: weightForChoices(mathChoices, state.fonts),
-            mermaid: weightForChoices(effectiveChoices(state.targets.mermaid.fonts), state.fonts),
+        const defaultWeight = (pane?: {fonts: FontChoice[]; defaultFontWeight?: number}) =>
+            !pane?.fonts[0] || pane.fonts[0].kind === "default" ? pane?.defaultFontWeight : undefined;
+        const render = (pane: TargetSettings, size: number) =>
+            renderWeight(pane, state.fonts, options.systemFonts ?? [], loadedIds, this.boldStrokes, size);
+        const editorSize = state.targets.content.size ?? globalThis.window?.siyuan?.config?.editor?.fontSize ?? 16;
+        const monoSize = editorSize * 0.85;
+        const mathSize = editorSize * 1.21;
+        const mathPane = (pane: TargetSettings, choices: FontChoice[]) =>
+            defaultWeight(pane) !== undefined ? pane : {...pane, fonts: choices};
+        const primary = {
+            ui: render(state.targets.ui, 16),
+            content: render(state.targets.content, editorSize),
+            mono: render(state.targets.mono, monoSize),
+            math: render(mathPane(state.targets.math, mathChoices), mathSize),
         };
-        const mathVariableWeight = variableWeightForChoices(mathChoices, state.fonts);
+        const monoBlockRender = state.targets.mono.decoupled
+            ? (state.targets.mono.secondary ? render(state.targets.mono.secondary, monoSize) : {weight: null}) : primary.mono;
+        const mathBlockChoices = effectiveMathChoices(state.targets.math.secondary?.fonts || []);
+        const mathBlockRender = state.targets.math.decoupled
+            ? (state.targets.math.secondary ? render(mathPane(state.targets.math.secondary, mathBlockChoices), mathSize) : {weight: null})
+            : primary.math;
+        const graphWeight = render(state.targets.graph, 16);
+        const mermaid = mermaidOverrides(state, loadedIds, options.systemFonts, this.boldStrokes);
+        const weights = {
+            ui: primary.ui.weight, content: primary.content.weight, mono: primary.mono.weight, math: primary.math.weight,
+            graph: graphWeight.weight, mermaid: mermaid.fontWeight ?? null,
+        };
+        const mathVariableWeight = defaultWeight(state.targets.math) ?? (mathChoices.length === 1 ? variableWeightForChoices(mathChoices, state.fonts) : null);
 
         if (ui) vars.push(["--b3-font-family", `${EMOJI_RESET}, ${ui}, ${this.baselineFamilies.ui}`]);
         if (content) {
@@ -114,6 +142,7 @@ export class StyleManager {
         if (weights.mono !== null) vars.push(["--b3-font-weight-editor-code", String(weights.mono)]);
         if (supportsGraphFonts()) {
             if (graph) vars.push(["--b3-font-family-graph", `${graph}, ${this.baselineFamilies.graph}`]);
+            if (graphWeight.strokeEm) vars.push(["--bfm-graph-stroke-em", String(graphWeight.strokeEm)]);
             if (weights.graph !== null) vars.push(["--bfm-font-weight-graph", String(weights.graph)]);
         }
         if (emoji) vars.push(["--b3-font-family-emoji", `${emoji}, ${this.baselineFamilies.emoji}`]);
@@ -127,20 +156,13 @@ export class StyleManager {
             document.head.appendChild(style);
         }
         const monoBlock = state.targets.mono.decoupled ? familyForChoices(state.targets.mono.secondary?.fonts || [], state.fonts, loadedIds, runtimeFamily, this.baselineFamilies.mono) || this.baselineFamilies.mono : mono;
-        const mathBlockChoices = effectiveMathChoices(state.targets.math.secondary?.fonts || []);
         const mathBlock = state.targets.math.decoupled
             ? familyForChoices(mathBlockChoices, state.fonts, loadedIds, runtimeFamily, this.baselineFamilies.math)
             : null;
-        const monoBlockWeight = state.targets.mono.decoupled
-            ? weightForChoices(state.targets.mono.secondary?.fonts || [], state.fonts)
-            : weights.mono;
-        const mathBlockWeight = state.targets.math.decoupled
-            ? weightForChoices(mathBlockChoices, state.fonts)
-            : weights.math;
         const mathBlockVariableWeight = state.targets.math.decoupled
-            ? variableWeightForChoices(mathBlockChoices, state.fonts)
+            ? defaultWeight(state.targets.math.secondary) ?? (mathBlockChoices.length === 1 ? variableWeightForChoices(mathBlockChoices, state.fonts) : null)
             : mathVariableWeight;
-        const mindmap = mindmapOverrides(state, loadedIds);
+        const mindmap = mindmapOverrides(state, loadedIds, options.systemFonts, this.boldStrokes);
         const mindmapDeclarations = [
             mindmap.fontFamily ? `font-family: ${mindmap.fontFamily} !important;` : "",
             mindmap.fontSize !== undefined ? `font-size: ${mindmap.fontSize}px !important;` : "",
@@ -148,27 +170,46 @@ export class StyleManager {
         const mindmapRules = supportsMindmapFonts() ? [
             mindmapDeclarations ? `.mindmap-view .mindmap-view__node, .mindmap-view .mindmap-view__content, .mindmap-view .mindmap-view__editor .protyle-wysiwyg { ${mindmapDeclarations} }` : "",
             // Virtual root and summary nodes keep SiYuan's emphasis weight.
-            mindmap.fontWeight !== undefined ? `.mindmap-view .mindmap-view__node:not(.mindmap-view__node--virtual), .mindmap-view .mindmap-view__node:not(.mindmap-view__node--virtual) .mindmap-view__content, .mindmap-view .mindmap-view__editor .protyle-wysiwyg { font-weight: ${mindmap.fontWeight} !important; }` : "",
+            mindmap.fontWeight !== undefined ? `.mindmap-view .mindmap-view__node:not(.mindmap-view__node--virtual), .mindmap-view .mindmap-view__node:not(.mindmap-view__node--virtual) .mindmap-view__content, .mindmap-view .mindmap-view__editor .protyle-wysiwyg { font-weight: ${mindmap.fontWeight} !important; -webkit-text-stroke-width: ${mindmap.strokeEm ?? 0}em; }` : "",
         ] : [];
         const rootRule = vars.length ? `${ROOT_SELECTOR} { ${vars.map(([name, value]) => `${name}: ${value} !important;`).join(" ")} }` : "";
-        style.textContent = [
+        let headingStroke = false;
+        const headingRules = HEADING_TARGETS.map(target => {
+            const settings = state.targets[target];
+            const followsEditor = !settings.fonts[0] || settings.fonts[0].kind === "default";
+            const inheritWeight = settings.useThemeWeight || (followsEditor && settings.defaultFontWeight === undefined);
+            const pane = inheritWeight ? settings : headingPane(settings, state.targets.content, state.fonts, options.systemFonts);
+            const first = pane.fonts[0];
+            const editor = state.targets.content.fonts[0];
+            // A different static face must be loaded by its own runtime family.
+            // For the same face leave the entire inherited editor stack intact.
+            const variant = followsEditor && first?.kind === "imported" && editor?.kind === "imported" && first.id !== editor.id;
+            const choices = variant ? [first, ...settings.fonts.slice(1)] : effectiveChoices(settings.fonts);
+            const family = familyForChoices(choices, state.fonts, loadedIds, runtimeFamily, EDITOR_FAMILY);
+            const {weight, strokeEm} = inheritWeight ? {weight: null, strokeEm: undefined}
+                : render(pane, settings.size ?? options.headingSize?.(target) ?? 16);
+            if (strokeEm) headingStroke = true;
+            const declarations = [
+                family ? `font-family: ${emoji ? `${emoji}, ` : ""}${family}, ${EDITOR_FAMILY} !important;` : "",
+                settings.size !== null ? `font-size: ${settings.size}px !important;` : "",
+                weight !== null ? `font-weight: ${weight} !important;` : "",
+                strokeEm ? `-webkit-text-stroke-width: ${strokeEm}em;` : "",
+            ].filter(Boolean).join(" ");
+            return declarations ? `.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="${target}"], .b3-typography:not(.b3-typography--default) ${target} { ${declarations} }` : "";
+        });
+        const css = [
             rootRule,
             ...restrictedEmoji.faceRules,
+            ...fallbackFaceRules(state, options),
             ...mindmapRules,
-            this.buildRules(state, {ui, content, mono, graph, emoji, math, mermaid: null, mindmap: null}, {monoBlock, mathBlock}, weights, monoBlockWeight, mathBlockWeight, mathVariableWeight, mathBlockVariableWeight, options),
-            ...HEADING_TARGETS.map((target) => {
-                const settings = state.targets[target];
-                const choices = effectiveChoices(settings.fonts);
-                const family = familyForChoices(choices, state.fonts, loadedIds, runtimeFamily, EDITOR_FAMILY);
-                const weight = weightForChoices(choices, state.fonts);
-                const declarations = [
-                    family ? `font-family: ${emoji ? `${emoji}, ` : ""}${family}, ${EDITOR_FAMILY} !important;` : "",
-                    settings.size !== null ? `font-size: ${settings.size}px !important;` : "",
-                    weight !== null ? `font-weight: ${weight} !important;` : "",
-                ].filter(Boolean).join(" ");
-                return declarations ? `.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="${target}"], .b3-typography:not(.b3-typography--default) ${target} { ${declarations} }` : "";
-            }),
+            // Diagrams can be rendered before the Mermaid runtime hook is ready.
+            mermaid.fontFamily ? `[data-subtype="mermaid"] svg ${MERMAID_TEXT} { font-family: ${mermaid.fontFamily} !important; }` : "",
+            mermaid.fontWeight !== undefined ? `[data-subtype="mermaid"] svg ${MERMAID_TEXT} { font-weight: ${mermaid.fontWeight} !important; }` : "",
+            this.buildRules(state, {ui, content, mono, graph, emoji, math, mermaid: null, mindmap: null}, {monoBlock, mathBlock}, weights, monoBlockRender.weight, mathBlockRender.weight, mathVariableWeight, mathBlockVariableWeight, options),
+            ...syntheticWeightRules(state, primary, monoBlockRender, mathBlockRender, headingStroke, !!mindmap.strokeEm, mermaid.strokeEm),
+            ...headingRules,
         ].filter(Boolean).join("\n");
+        if (style.textContent !== css) style.textContent = css;
     }
 
     destroy(): void {
@@ -180,7 +221,7 @@ export class StyleManager {
         // Matches SiYuan's global font weight rule; form controls do not inherit it.
         if (weights.ui !== null) rules.push(`body, button, input, select, textarea { font-weight: ${weights.ui}; }`);
         if (weights.content !== null) rules.push(`.b3-typography:not(.b3-typography--default), .protyle-wysiwyg, .protyle-title { font-weight: ${weights.content}; }`);
-        if (weights.mono !== null) rules.push(`${INLINE_CODE_SELECTORS} { font-weight: ${weights.mono} !important; }`);
+        if (weights.mono !== null) rules.push(`${INLINE_CODE_WEIGHT_SELECTORS} { font-weight: ${weights.mono} !important; }`);
         if (families.emoji) {
             rules.push(`.b3-typography:not(.b3-typography--default),
 .protyle-wysiwyg,
@@ -190,6 +231,13 @@ export class StyleManager {
             rules.push(`${MONO_BLOCK_SELECTORS} { font-family: ${EMOJI_RESET}, ${separated.monoBlock}, ${this.baselineFamilies.mono} !important;${monoBlockWeight === null ? "" : ` font-weight: ${monoBlockWeight} !important;`} }`);
         } else if (monoBlockWeight !== null) {
             rules.push(`${MONO_BLOCK_SELECTORS} { font-weight: ${monoBlockWeight} !important; }`);
+        }
+        if (!families.math && weights.math !== null) {
+            const root = state.targets.math.decoupled ? ".katex:not(.katex-display .katex)" : ".katex";
+            rules.push(`${safeMathSelectors(root)} { font-weight: ${weights.math} !important; }`);
+        }
+        if (state.targets.math.decoupled && !separated.mathBlock && mathBlockWeight !== null) {
+            rules.push(`${safeMathSelectors(".katex-display .katex")} { font-weight: ${mathBlockWeight} !important; }`);
         }
         if (families.math) {
             const fallbackOnly = hasLeadingSiyuanDefault(state.targets.math.fonts);
@@ -228,6 +276,78 @@ export class StyleManager {
         }
         return rules.join("\n");
     }
+}
+
+function fallbackFaceRules(state: PluginState, options: ApplyOptions): string[] {
+    const faces = new Map<string, string>();
+    for (const [target, pane] of Object.entries(state.targets)) {
+        if (target === "emoji") continue;
+        for (const stack of [pane.fonts, ...(pane.decoupled && pane.secondary ? [pane.secondary.fonts] : [])]) {
+            const choices = target === "math" ? effectiveMathChoices(stack) : stack;
+            for (const choice of choices.slice(1)) {
+                const alias = fallbackAlias(choice, state.fonts);
+                if (!alias || faces.has(alias) || choice.kind === "default") continue;
+                let source: string;
+                let variation = "";
+                if (choice.kind === "imported") {
+                    const url = options.fontUrls?.get(choice.id);
+                    if (!url) continue;
+                    source = `url(${quoteFamily(url)})`;
+                    const weight = variableWeightForChoices([choice], state.fonts);
+                    if (weight !== null) variation = `font-variation-settings: "wght" ${weight};`;
+                } else {
+                    const face = options.systemFonts?.find(font => font.family === choice.family && font.weight === choice.weight);
+                    const names = new Set([face?.displayName ?? choice.displayName, choice.displayName, ...(face?.aliases ?? []), choice.family]);
+                    source = [...names].map(name => `local(${quoteFamily(name)})`).join(", ");
+                }
+                faces.set(alias, `@font-face { font-family: ${quoteFamily(alias)}; src: ${source}; font-weight: 1 1000; ${variation} }`);
+            }
+        }
+    }
+    return [...faces.values()];
+}
+
+// Only intermediate values need an outline. At 700, buildRules already requests
+// the same CSS weight as SiYuan's strong mark, including native font synthesis.
+function syntheticWeightRules(state: PluginState, primary: Record<"ui" | "content" | "mono" | "math", RenderWeight>,
+    monoBlock: RenderWeight, mathBlock: RenderWeight, headingStroke: boolean, mindmapStroke: boolean, mermaidStroke?: number): string[] {
+    function stroke({weight, strokeEm}: RenderWeight): string | undefined {
+        if (strokeEm) return `font-weight: ${weight} !important; -webkit-text-stroke-width: ${strokeEm.toFixed(6)}em;`;
+    }
+    const {math} = state.targets;
+    const uiStroke = stroke(primary.ui);
+    const contentStroke = stroke(primary.content);
+    const monoStroke = stroke(primary.mono);
+    const blockStroke = stroke(monoBlock);
+    const mathStroke = stroke(primary.math);
+    const displayStroke = stroke(mathBlock);
+    const rules: string[] = [];
+    const add = (selector: string, value?: string, clearInherited = false) => {
+        if (value || clearInherited) rules.push(`${selector} { ${value ?? "-webkit-text-stroke-width: 0;"} }`);
+    };
+    add("body, button, input, select, textarea", uiStroke);
+    add(".b3-typography:not(.b3-typography--default), .protyle-wysiwyg, .protyle-title", contentStroke, !!uiStroke);
+    add(INLINE_CODE_WEIGHT_SELECTORS, monoStroke, !!(uiStroke || contentStroke || headingStroke || mindmapStroke));
+    add(MONO_BLOCK_SELECTORS, blockStroke, !!(uiStroke || contentStroke));
+    // Stroke inherits even when SiYuan explicitly sets the bold weight. A zero-specificity
+    // reset blocks that inheritance without overriding the theme's own emphasis styles.
+    add(`:where(.protyle-wysiwyg, .b3-typography, .protyle-title, .table__cell-rich, .mindmap-view__content) ${BOLD_MARK}`,
+        undefined, !!(headingStroke || mindmapStroke || mermaidStroke || contentStroke || uiStroke || monoStroke || blockStroke));
+    if (mermaidStroke || contentStroke || uiStroke) {
+        add('[data-subtype="mermaid"] svg', "-webkit-text-stroke-width: 0;");
+        add('[data-subtype="mermaid"] svg foreignObject', mermaidStroke ? `-webkit-text-stroke-width: ${mermaidStroke}em;` : undefined);
+        if (mermaidStroke) {
+            add('[data-subtype="mermaid"] svg text', `stroke: currentColor !important; stroke-width: ${mermaidStroke}em !important; paint-order: stroke fill;`);
+        }
+    }
+    if (uiStroke || contentStroke) add(".mindmap-view", "-webkit-text-stroke-width: 0;");
+    if (headingStroke || mindmapStroke) add(".katex", "-webkit-text-stroke-width: 0;");
+    add(".katex, .protyle-wysiwyg [data-type=NodeHeading], .b3-typography :is(h1,h2,h3,h4,h5,h6)", undefined, !!(uiStroke || contentStroke));
+    const mathRoot = math.decoupled ? ".katex:not(.katex-display .katex)" : ".katex";
+    add(hasLeadingSiyuanDefault(math.fonts) ? fallbackMathSelectors(mathRoot) : safeMathSelectors(mathRoot), mathStroke);
+    if (math.decoupled) add(hasLeadingSiyuanDefault(math.secondary?.fonts ?? [])
+        ? fallbackMathSelectors(".katex-display .katex") : safeMathSelectors(".katex-display .katex"), displayStroke);
+    return rules;
 }
 
 function isOnlySiyuanDefault(choices: FontChoice[]): boolean {
