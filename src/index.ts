@@ -1,4 +1,5 @@
 import {escapeHtml} from "./html";
+import {bindFontDrop} from "./font-drop";
 import {fontMenuGroups, fontMenuHtml, handleFontMenuKey, positionFontMenu, preferredImportedFont} from "./font-menu";
 import * as SiyuanAPI from "siyuan";
 import {confirm, Custom, Dialog, getAllModels, getFrontend, Menu, openTab, openWindow, Plugin, Setting, showMessage} from "siyuan";
@@ -103,6 +104,7 @@ export default class SiYuanFontStudio extends Plugin {
     private importedGroups = groupImportedFonts([]);
     private managerDialog?: Dialog;
     private managerTab?: Custom;
+    private unbindFontDrop?: () => void;
     private windowChannel?: BroadcastChannel;
     // The last state this window sent or received, so updates are not echoed back.
     private sharedState = "";
@@ -116,6 +118,7 @@ export default class SiYuanFontStudio extends Plugin {
     private graphObserver?: MutationObserver;
     private mermaidScriptObserver?: MutationObserver;
     private saveChain: Promise<void> = Promise.resolve();
+    private fontImportChain: Promise<void> = Promise.resolve();
     private activeSecondaryTab: Partial<Record<FontTarget, boolean>> = {};
     private selectedLibraryVariants = new Map<string, string>();
     private fontPreviewObservers = new Map<HTMLElement, IntersectionObserver>();
@@ -272,6 +275,7 @@ export default class SiYuanFontStudio extends Plugin {
         this.presetCatalogDialog?.destroy();
         this.exampleDownloadAbort?.abort();
         this.exampleDownloadDialog?.destroy();
+        this.setFontDropTarget();
         this.managerDialog?.destroy();
         this.windowChannel?.close();
         this.styleManager?.destroy();
@@ -582,11 +586,20 @@ export default class SiYuanFontStudio extends Plugin {
                 if (this.managerDialog !== dialog) return;
                 this.disconnectFontPreviewObservers();
                 this.managerDialog = undefined;
-                if (!this.managerTab) this.fontLoader.releasePreviews(this.state);
+                if (!this.managerTab) {
+                    this.setFontDropTarget();
+                    this.fontLoader.releasePreviews(this.state);
+                }
             },
         });
         this.managerDialog.element.querySelector<HTMLButtonElement>(".b3-dialog__action button")?.addEventListener("click", () => this.managerDialog?.destroy());
+        this.setFontDropTarget(dialog.element.querySelector<HTMLElement>(".b3-dialog__container, .bfm-manager"));
         this.renderManager();
+    }
+
+    private setFontDropTarget(container?: HTMLElement | null): void {
+        this.unbindFontDrop?.();
+        this.unbindFontDrop = container ? bindFontDrop(container, this.i18n.dropFonts, files => this.queueFontImport(files)) : undefined;
     }
 
     private managerMode(): ManagerMode {
@@ -601,11 +614,13 @@ export default class SiYuanFontStudio extends Plugin {
     private mountManagerTab(custom: Custom): void {
         this.managerTab = custom;
         custom.element.innerHTML = `<div class="bfm-manager bfm-manager--window"></div>`;
+        this.setFontDropTarget(custom.element as HTMLElement);
         this.renderManager();
     }
 
     private unmountManagerTab(custom: Custom): void {
         if (this.managerTab !== custom) return;
+        this.setFontDropTarget();
         this.disconnectFontPreviewObservers();
         this.managerTab = undefined;
         if (!this.managerDialog) this.fontLoader.releasePreviews(this.state);
@@ -879,7 +894,8 @@ export default class SiYuanFontStudio extends Plugin {
         });
         root.querySelector<HTMLInputElement>("input[data-role='font-input']")?.addEventListener("change", (event) => {
             const input = event.currentTarget as HTMLInputElement;
-            void this.importFiles(Array.from(input.files || [])).finally(() => { input.value = ""; });
+            this.queueFontImport(Array.from(input.files || []));
+            input.value = "";
         });
         root.querySelectorAll<HTMLButtonElement>("button[data-delete]").forEach((button) => {
             button.addEventListener("click", () => this.confirmDelete(button.dataset.delete!));
@@ -1950,6 +1966,16 @@ export default class SiYuanFontStudio extends Plugin {
         } catch (error) {
             showMessage(`${this.i18n.folderOpenFailed}: ${escapeHtml(errorMessage(error))}`, 7000, "error");
         }
+    }
+
+    private queueFontImport(files: File[]): void {
+        if (!files.length) return;
+        // Each batch must see the fonts saved by the previous drop or file picker.
+        this.fontImportChain = this.fontImportChain.then(() => {
+            if (!this.disposed) return this.importFiles(files);
+        }).catch(error => {
+            showMessage(`${this.i18n.importFailed}: ${escapeHtml(errorMessage(error))}`, 7000, "error");
+        });
     }
 
     private async importFiles(files: File[]): Promise<void> {

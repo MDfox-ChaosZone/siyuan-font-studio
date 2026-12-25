@@ -10,6 +10,26 @@
   }
 }
 
+:where([data-sfs-font-drop]) {
+  position: relative;
+}
+
+[data-sfs-font-drop]::after {
+  content: attr(data-sfs-font-drop);
+  position: absolute;
+  inset: 8px;
+  z-index: 40;
+  pointer-events: none;
+  display: grid;
+  place-items: center;
+  border: 2px dashed var(--b3-theme-primary);
+  border-radius: var(--b3-border-radius-b);
+  background: color-mix(in srgb, var(--b3-theme-surface) 90%, transparent);
+  color: var(--b3-theme-on-surface);
+  font-size: 18px;
+  font-weight: 600;
+}
+
 // The settings page as the only tab of its own window.
 .bfm-manager--window {
   height: 100%;

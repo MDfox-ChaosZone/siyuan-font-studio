@@ -2,6 +2,7 @@
   "openManager": "Open SiYuan Font Studio",
   "managerTitle": "SiYuan Font Studio",
   "importFonts": "Import fonts",
+  "dropFonts": "Drop to import fonts",
   "openFontFolder": "Open installed fonts folder",
   "fontLibrary": "Font library",
   "fontFormatHintPrefix": "WOFF2 is recommended for its smaller file size. Convert TTF/OTF fonts online with “",

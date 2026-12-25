@@ -16,17 +16,20 @@
 | Emoji | ✅ | ❌ | ❌ |
 
 - Select multiple fonts to fill in missing characters.
-- Import fonts, save presets and switch between them. Exports can include font files. Check font licenses before sharing.
+- Drag one or more font files onto the plugin settings page to import them.
+- Save presets and switch between them. Exports can include font files. Check font licenses before sharing.
 - For personal use, the smaller WOFF2 font format is recommended to reduce memory and storage usage.
   - TTF/OTF fonts can be converted with [CloudConvert](https://cloudconvert.com/ttf-to-woff2) or my [FontConvert](https://github.com/MDfox-ChaosZone/Font-Converter) tool.
   - When distributing fonts, use the original font files to comply with any restrictions in their licenses.
 
 ## Changelog
 
-- **v3.0.0**: Added font weight controls.
+- **v3.1.0**: Added drag-and-drop font import.
 
 <details>
 <summary>Earlier entries</summary>
+
+- **v3.0.0**: Added font weight controls.
 
 - **v2.0.1**: Fixed font selection menus being clipped by settings groups in Neo and other themes, leaving the monospace and formula font lists only partially visible.
 

@@ -2,6 +2,7 @@
   "openManager": "打开思源字体工坊",
   "managerTitle": "思源字体工坊",
   "importFonts": "导入字体",
+  "dropFonts": "松开以导入字体",
   "openFontFolder": "打开已安装字体文件夹",
   "fontLibrary": "字体库",
   "fontFormatHintPrefix": "推荐使用体积更小的 WOFF2 字体格式。TTF/OTF 字体格式可以通过“",
