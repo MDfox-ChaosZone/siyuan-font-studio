@@ -1,4 +1,5 @@
-export const HEADING_TARGETS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+export const HEADING_LEVELS = ["h1", "h2", "h3", "h4", "h5", "h6"] as const;
+export const HEADING_TARGETS = ["documentTitle", ...HEADING_LEVELS] as const;
 export type HeadingTarget = typeof HEADING_TARGETS[number];
 
 export function isHeading(target: FontTarget): target is HeadingTarget {
@@ -110,6 +111,7 @@ export const DEFAULT_STATE: PluginState = {
     targets: {
         ui: {fonts: [], size: null},
         content: {fonts: [], size: null},
+        documentTitle: {fonts: [], size: null},
         h1: {fonts: [], size: null},
         h2: {fonts: [], size: null},
         h3: {fonts: [], size: null},

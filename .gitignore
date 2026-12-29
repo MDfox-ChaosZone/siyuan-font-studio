@@ -1,6 +1,7 @@
 node_modules/
 dist/
 index.js
+/preview-worker.js
 index.css
 /i18n/
 package.zip

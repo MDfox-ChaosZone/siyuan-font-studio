@@ -137,6 +137,7 @@
   "folderOpenFailed": "Unable to open the fonts folder",
   "headingFonts": "Heading font settings",
   "followDocument": "Inherit editor font",
+  "documentTitleFont": "Document title",
   "h1Font": "Heading 1 (H1)",
   "h2Font": "Heading 2 (H2)",
   "h3Font": "Heading 3 (H3)",

@@ -137,6 +137,7 @@
   "folderOpenFailed": "无法打开字体文件夹",
   "headingFonts": "各级标题字体设置",
   "followDocument": "继承编辑器字体",
+  "documentTitleFont": "文档标题",
   "h1Font": "一级标题 H1",
   "h2Font": "二级标题 H2",
   "h3Font": "三级标题 H3",

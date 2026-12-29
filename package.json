@@ -1,6 +1,6 @@
 {
   "name": "siyuan-font-studio",
-  "version": "3.1.0",
+  "version": "3.2.0",
   "description": "Import and configure fonts for SiYuan's interface, editor, code, formulas and diagrams",
   "main": "index.js",
   "scripts": {
@@ -40,6 +40,8 @@
   },
   "dependencies": {
     "fflate": "^0.8.3",
-    "fontkit": "^2.0.4"
+    "fontkit": "^2.0.4",
+    "harfbuzzjs": "1.6.4",
+    "woff2-encoder": "2.0.0"
   }
 }

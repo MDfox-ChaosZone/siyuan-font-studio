@@ -2,7 +2,7 @@ import {headingPane} from "./weight-controls";
 import {strFromU8, strToU8, unzipSync, zip, type Zippable} from "fflate";
 import {companionFonts, MAX_FONT_BYTES, SUPPORTED_EXTENSIONS} from "./font-utils";
 import {parseState} from "./state";
-import {HEADING_TARGETS, FontChoice, FontPreset, FontTarget, isHeading, ImportedFont, TARGETS, TargetSettings} from "./types";
+import {FontChoice, FontPreset, FontTarget, isHeading, ImportedFont, TARGETS, TargetSettings} from "./types";
 
 export const PRESET_FILE_FORMAT = "siyuan-font-studio-preset";
 export const PRESET_FILE_VERSION = 1;
@@ -253,8 +253,8 @@ export function parsePresetConfig(value: unknown, fonts: ImportedFont[]): Import
     const targets = {} as Record<FontTarget, TargetSettings>;
     for (const target of TARGETS) {
         const settings = source.targets[target];
-        // Older v1 presets have no per-heading or mind map settings.
-        if (settings === undefined && (HEADING_TARGETS.includes(target as typeof HEADING_TARGETS[number]) || target === "mindmap")) {
+        // Older v1 presets may lack document title, heading or mind map settings.
+        if (settings === undefined && (isHeading(target) || target === "mindmap")) {
             targets[target] = {fonts: [], size: null};
             continue;
         }

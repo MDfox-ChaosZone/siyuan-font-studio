@@ -27,7 +27,8 @@ describe("independent heading weights", () => {
         const manager = new StyleManager();
         function apply() {
             manager.apply(state, new Set(["r"]));
-            return style.textContent.split("\n").find(line => line.includes(`[data-subtype="${target}"]`));
+            const selector = target === "documentTitle" ? ".protyle-title .protyle-title__input" : `[data-subtype="${target}"]`;
+            return style.textContent.split("\n").find(line => line.includes(selector));
         }
         expect(apply()).toBeUndefined();
         model.set(550);
@@ -37,10 +38,22 @@ describe("independent heading weights", () => {
         expect(style.textContent).toContain(':where(strong, b, [data-type~="strong"]) { -webkit-text-stroke-width: 0; }');
         model.set(700);
         expect(apply()).toContain("font-weight: 700 !important;");
-        expect(apply()).not.toContain("stroke");
+        if (target === "documentTitle") expect(apply()).toContain("-webkit-text-stroke-width: 0;");
+        else expect(apply()).not.toContain("stroke");
         model.clear!();
         expect(apply()).toBeUndefined();
         expect(state.targets.content).toEqual(pane(520));
+    });
+
+    it("keeps synthetic title weight overrides out of the rest of the page", () => {
+        const state = parseState(null);
+        state.fonts = [font];
+        state.targets.documentTitle = pane(550);
+        const style = stubStyleDocument();
+        new StyleManager().apply(state, new Set(["r"]));
+        expect(style.textContent.trim().split("\n")).toEqual([
+            expect.stringMatching(/^\.protyle-title \.protyle-title__input \{ .*stroke-width: 0\.0175em; \}$/),
+        ]);
     });
 
     it("retains a custom heading family and size on theme reset, including across preset round trips", () => {

@@ -134,7 +134,7 @@ export class FontLoader {
         return true;
     }
 
-    // Previewing a large library must not keep every face and Blob alive after closing.
+    // Release full fonts that were deselected while the dialog was open.
     releasePreviews(state: PluginState): void {
         const selected = new Set(selectedFontRequests(state).filter(request => !request.emoji).map(request => request.id));
         for (const id of this.faces.keys()) {
@@ -181,7 +181,7 @@ export class FontLoader {
     }
 }
 
-function faceDescriptors(font: ImportedFont): FontFaceDescriptors {
+export function faceDescriptors(font: ImportedFont): FontFaceDescriptors {
     const style = (font.fontStyle || "").toLocaleLowerCase();
     const axis = font.variationAxes?.wght;
     return {

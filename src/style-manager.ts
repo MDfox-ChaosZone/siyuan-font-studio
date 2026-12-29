@@ -1,7 +1,7 @@
 import {headingPane, renderWeight, RenderWeight} from "./weight-controls";
 import {BoldStrokeCache} from "./bold-stroke";
 import {EMOJI_UNICODE_RANGE, emojiRuntimeFamily, fallbackAlias, familyForChoices, quoteFamily, runtimeFamily, variableWeightForChoices} from "./font-utils";
-import {BaseFontTarget, FontChoice, FontTarget, HEADING_TARGETS, ImportedFont, PluginState, SystemFont, TargetSettings} from "./types";
+import {BaseFontTarget, FontChoice, FontTarget, HEADING_TARGETS, HeadingTarget, ImportedFont, isHeading, PluginState, SystemFont, TargetSettings} from "./types";
 import {mermaidOverrides, MERMAID_TEXT} from "./mermaid";
 import {mindmapOverrides} from "./mindmap";
 import {supportsGraphFonts, supportsMindmapFonts} from "./compatibility";
@@ -23,6 +23,8 @@ const ROOT_SELECTOR = ":root:root:root";
 const SIYUAN_LINE_HEIGHT = 1.625;
 const INLINE_CODE_SELECTORS = '.b3-typography code:not(.hljs), .protyle-wysiwyg span[data-type~="code"]';
 const BOLD_MARK = ':where(strong, b, [data-type~="strong"])';
+// Both plain and rich document names live here. History panels reuse the input class alone.
+const DOCUMENT_TITLE = ".protyle-title .protyle-title__input";
 // A SiYuan span can carry both code and strong. Exclude it from weight rules only.
 const INLINE_CODE_WEIGHT_SELECTORS = `:is(${INLINE_CODE_SELECTORS}):not(${BOLD_MARK}, ${BOLD_MARK} *)`;
 const MONO_BLOCK_SELECTORS = '.b3-typography .hljs, .protyle-wysiwyg .hljs, .protyle-linenumber__rows, textarea[style*="--b3-font-family-code"], textarea[style*="--b3-font-family-editor-code"]';
@@ -31,7 +33,7 @@ const CODE_BLOCK_SELECTORS = ".b3-typography .code-block, .protyle-wysiwyg .code
 export interface ApplyOptions {
     /** Fallback for SiYuan builds without the editor font-size plugin API. */
     cssEditorFontSize?: boolean;
-    headingSize?: (target: FontTarget) => number;
+    headingSize?: (target: HeadingTarget) => number;
     systemFonts?: SystemFont[];
     fontUrls?: ReadonlyMap<string, string>;
 }
@@ -84,7 +86,7 @@ export class StyleManager {
     }
 
     getBaselineFamily(target: FontTarget): string {
-        return this.baselineFamilies[HEADING_TARGETS.includes(target as typeof HEADING_TARGETS[number]) ? "content" : target as BaseFontTarget];
+        return this.baselineFamilies[isHeading(target) ? "content" : target];
     }
 
     apply(state: PluginState, loadedIds: Set<string>, emojiLoadedIds = loadedIds, options: ApplyOptions = {}): void {
@@ -188,14 +190,19 @@ export class StyleManager {
             const family = familyForChoices(choices, state.fonts, loadedIds, runtimeFamily, EDITOR_FAMILY);
             const {weight, strokeEm} = inheritWeight ? {weight: null, strokeEm: undefined}
                 : render(pane, settings.size ?? options.headingSize?.(target) ?? 16);
-            if (strokeEm) headingStroke = true;
+            const isTitle = target === "documentTitle";
+            if (strokeEm && !isTitle) headingStroke = true;
             const declarations = [
                 family ? `font-family: ${emoji ? `${emoji}, ` : ""}${family}, ${EDITOR_FAMILY} !important;` : "",
                 settings.size !== null ? `font-size: ${settings.size}px !important;` : "",
                 weight !== null ? `font-weight: ${weight} !important;` : "",
-                strokeEm ? `-webkit-text-stroke-width: ${strokeEm}em;` : "",
+                strokeEm ? `-webkit-text-stroke-width: ${strokeEm}em;`
+                    : isTitle && weight !== null && primary.content.strokeEm ? "-webkit-text-stroke-width: 0;" : "",
             ].filter(Boolean).join(" ");
-            return declarations ? `.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="${target}"], .b3-typography:not(.b3-typography--default) ${target} { ${declarations} }` : "";
+            if (!declarations) return "";
+            const selector = isTitle ? DOCUMENT_TITLE
+                : `.protyle-wysiwyg [data-type="NodeHeading"][data-subtype="${target}"], .b3-typography:not(.b3-typography--default) ${target}`;
+            return `${selector} { ${declarations} }`;
         });
         const css = [
             rootRule,

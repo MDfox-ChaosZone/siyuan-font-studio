@@ -5,11 +5,11 @@ export const FONT_STORAGE_ROOT = `${PLUGIN_STORAGE_ROOT}/fonts`;
 
 type StoredFont = Pick<ImportedFont, "storageName">;
 
-function fontPath(font: StoredFont): string {
+function fontPath(font: StoredFont, preview = false): string {
     if (!font.storageName.trim() || /[\\/:\x00-\x1f]|[. ]$/.test(font.storageName)) {
         throw new Error("Invalid font storage name");
     }
-    return `${FONT_STORAGE_ROOT}/${font.storageName}`;
+    return preview ? `${PLUGIN_STORAGE_ROOT}/previews/${font.storageName}.bin` : `${FONT_STORAGE_ROOT}/${font.storageName}`;
 }
 
 export function storedFontFileName(font: Pick<ImportedFont, "id" | "originalName" | "extension">): string {
@@ -33,9 +33,9 @@ async function parseKernelResponse(response: Response): Promise<void> {
     if (!response.ok || payload.code !== 0) throw new Error(payload.msg || `Kernel API error ${payload.code}`);
 }
 
-export async function writeFontFile(font: StoredFont, file: File, appId?: string): Promise<void> {
+export async function writeFontFile(font: StoredFont, file: File, appId?: string, preview = false): Promise<void> {
     const body = new FormData();
-    body.append("path", fontPath(font));
+    body.append("path", fontPath(font, preview));
     body.append("file", file, font.storageName);
     body.append("isDir", "false");
     if (appId) body.append("app", appId);
@@ -50,11 +50,11 @@ export async function ensureFontDirectory(appId?: string): Promise<void> {
     await parseKernelResponse(await fetch("/api/file/putFile", {method: "POST", body}));
 }
 
-export async function readFontFile(font: StoredFont): Promise<ArrayBuffer> {
+export async function readFontFile(font: StoredFont, preview = false): Promise<ArrayBuffer> {
     const response = await fetch("/api/file/getFile", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({path: fontPath(font)}),
+        body: JSON.stringify({path: fontPath(font, preview)}),
     });
     if (!response.ok || response.status === 202) throw new Error(`Unable to read font (${response.status})`);
     const type = response.headers.get("content-type") || "";
@@ -65,11 +65,11 @@ export async function readFontFile(font: StoredFont): Promise<ArrayBuffer> {
     return response.arrayBuffer();
 }
 
-export async function deleteFontFile(font: StoredFont, appId: string): Promise<void> {
+export async function deleteFontFile(font: StoredFont, appId: string, preview = false): Promise<void> {
     await parseKernelResponse(await fetch("/api/file/removeFile", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({path: fontPath(font), app: appId}),
+        body: JSON.stringify({path: fontPath(font, preview), app: appId}),
     }));
 }
 

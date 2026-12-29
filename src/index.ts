@@ -1,5 +1,7 @@
 import {escapeHtml} from "./html";
 import {bindFontDrop} from "./font-drop";
+import {PreviewLoader} from "./preview-loader";
+import {bindFontPreviews, firstLibraryFaces, libraryFace} from "./font-preview";
 import {fontMenuGroups, fontMenuHtml, handleFontMenuKey, positionFontMenu, preferredImportedFont} from "./font-menu";
 import * as SiyuanAPI from "siyuan";
 import {confirm, Custom, Dialog, getAllModels, getFrontend, Menu, openTab, openWindow, Plugin, Setting, showMessage} from "siyuan";
@@ -16,7 +18,6 @@ import {
     isItalicFont,
     MAX_FONT_BYTES,
     nameWithoutExtension,
-    runtimeFamily,
     sha256,
     SUPPORTED_EXTENSIONS,
 } from "./font-utils";
@@ -51,7 +52,7 @@ import {
 import {deleteFontFile, deletePluginStorage, ensureFontDirectory, FONT_STORAGE_ROOT, readFontFile, storedFontFileName, writeFontFile} from "./storage";
 import {StyleManager} from "./style-manager";
 import {FontLoader, selectedFontRequests} from "./font-loader";
-import {ADVANCED_TARGETS, HEADING_TARGETS, isHeading, FontChoice, FontPreset, FontTarget, ImportedFont, ManagerMode, PluginState, SIMPLE_TARGETS, SystemFont} from "./types";
+import {ADVANCED_TARGETS, HEADING_LEVELS, HEADING_TARGETS, HeadingTarget, isHeading, FontChoice, FontPreset, FontTarget, ImportedFont, ManagerMode, PluginState, SIMPLE_TARGETS, SystemFont} from "./types";
 import {cardWeight, closestWeight, startingWeight, supportsAssignedWeight} from "./weight-controls";
 
 const STATE_FILE = "font-manager.json";
@@ -122,6 +123,11 @@ export default class SiYuanFontStudio extends Plugin {
     private activeSecondaryTab: Partial<Record<FontTarget, boolean>> = {};
     private selectedLibraryVariants = new Map<string, string>();
     private fontPreviewObservers = new Map<HTMLElement, IntersectionObserver>();
+    private previews!: PreviewLoader;
+    private previewExpiry?: number;
+    private openingDialog = false;
+    private stateLoaded = false;
+    private tabReady = false;
     private mermaidRuntime?: MermaidRuntime;
     private mermaidOriginalInitialize?: MermaidRuntime["initialize"];
     private mermaidWrappedInitialize?: MermaidRuntime["initialize"];
@@ -138,6 +144,7 @@ export default class SiYuanFontStudio extends Plugin {
 
     async onload(): Promise<void> {
         this.disposed = false;
+        this.previews = new PreviewLoader(this.app.appId);
         this.fontLoader = new FontLoader(() => { void this.persist().catch(() => undefined); });
         this.addIcons(`<symbol id="iconSiYuanFontStudio" viewBox="0 0 32 32">
   <path fill-rule="evenodd" d="M8 4h4l7 24h-4.2l-1.6-5.5H6.8L5.2 28H1L8 4zm0 14.5h4l-2-7.3-2 7.3z"></path>
@@ -164,7 +171,8 @@ export default class SiYuanFontStudio extends Plugin {
         this.openWindowChannel();
         void this.removeLegacyCatalogCache();
         // A tab restored with the window renders once the saved state has loaded.
-        this.renderManager();
+        this.stateLoaded = true;
+        if (this.managerTab) void this.prepareManagerTab(this.managerTab);
         this.observeMermaidRuntime();
         await this.ensureSelectedFonts();
         if (this.disposed) return;
@@ -228,6 +236,7 @@ export default class SiYuanFontStudio extends Plugin {
         for (const font of this.state.fonts) if (!ids.has(font.id)) this.fontLoader.remove(font.id);
         // Font files may arrive after the settings that reference them.
         this.fontLoader.clearFailures();
+        this.previews.clear();
         this.state = next;
         this.headingDefaults.clear();
         this.sharedState = JSON.stringify(next);
@@ -261,6 +270,7 @@ export default class SiYuanFontStudio extends Plugin {
 
     onunload(): void {
         this.disposed = true;
+        window.clearTimeout(this.previewExpiry);
         this.themeObserver?.disconnect();
         this.siyuanStyleObserver?.disconnect();
         this.graphObserver?.disconnect();
@@ -285,6 +295,7 @@ export default class SiYuanFontStudio extends Plugin {
         document.querySelectorAll<HTMLCanvasElement>("canvas.graph__labels")
             .forEach((canvas) => applyGraphCanvasFontWeight(canvas, null));
         this.disconnectFontPreviewObservers();
+        this.previews.clear();
         this.fontLoader.destroy();
     }
 
@@ -309,7 +320,7 @@ export default class SiYuanFontStudio extends Plugin {
         if (!await this.fontLoader.ensure(font, emoji) || this.disposed) return;
         const selected = selectedFontRequests(this.state).some(request => request.id === font.id && request.emoji === emoji);
         if (selected) this.applySettings();
-        else if (!this.managerRoot()) this.fontLoader.releasePreviews(this.state);
+        else if (!this.managerRoot() && !this.openingDialog) this.fontLoader.releasePreviews(this.state);
         this.managerRoot()?.querySelectorAll<HTMLElement>(`[data-library-group="${CSS.escape(font.id)}"]`).forEach(row => {
             row.classList.toggle("bfm-font--error", Boolean(this.fontLoader.statuses.get(font.id)?.error));
         });
@@ -332,7 +343,7 @@ export default class SiYuanFontStudio extends Plugin {
         this.refreshDefaultSizes();
         const headingSignature = JSON.stringify([
             this.state.targets.ui.fonts, this.state.targets.content,
-            ...HEADING_TARGETS.map(target => this.state.targets[target]),
+            ...HEADING_LEVELS.map(target => this.state.targets[target]),
             this.state.targets.emoji.fonts, Array.from(loadedIds), Array.from(emojiLoadedIds),
         ]);
         if (headingSignature !== this.lastHeadingSignature) {
@@ -553,7 +564,53 @@ export default class SiYuanFontStudio extends Plugin {
         }
     }
 
-    private openManager(): void {
+    private initialLibraryFaces(height: number) {
+        return firstLibraryFaces(groupImportedFonts(this.state.fonts), this.selectedLibraryVariants, height);
+    }
+
+    private previewStatus(id: string) {
+        return this.fontLoader.statuses.get(id) ?? this.previews.get(id);
+    }
+
+    private async ensurePreview(font: ImportedFont, label: string): Promise<void> {
+        if (this.disposed || this.fontLoader.statuses.has(font.id)) return;
+        if (selectedFontRequests(this.state).some(item => !item.emoji && item.id === font.id)) {
+            await this.ensureFont(font);
+        } else {
+            await this.previews.ensure(font, label);
+        }
+    }
+
+    private keepPreviewsWarm(preload: boolean): void {
+        if (this.disposed || this.managerRoot() || this.openingDialog) return;
+        this.fontLoader.releasePreviews(this.state);
+        window.clearTimeout(this.previewExpiry);
+        this.previewExpiry = window.setTimeout(() => {
+            if (!this.managerRoot() && !this.openingDialog) this.previews.clear();
+        }, 15000);
+        if (preload) for (const {font, label} of this.initialLibraryFaces(window.innerHeight * 0.8)) {
+            void this.ensurePreview(font, label);
+        }
+    }
+
+    private async prepareLibrary(height: number): Promise<void> {
+        const missing = this.initialLibraryFaces(height).filter(({font}) => !this.previewStatus(font.id));
+        if (!missing.length) return;
+        // Direct commands may bypass the toolbar menu. Join its pending loads if present.
+        // A stalled kernel must not prevent access to the settings dialog.
+        let timer: number | undefined;
+        try {
+            await Promise.race([
+                Promise.all(missing.map(({font, label}) => this.ensurePreview(font, label))),
+                new Promise<void>(resolve => { timer = window.setTimeout(resolve, 2000); }),
+            ]);
+        } finally {
+            window.clearTimeout(timer);
+        }
+    }
+
+    private async openManager(): Promise<void> {
+        if (this.openingDialog || this.disposed) return;
         this.styleManager?.refreshBaselines();
         this.headingDefaults.clear();
         const nativeSize = window.siyuan.config?.editor.fontSize;
@@ -573,6 +630,13 @@ export default class SiYuanFontStudio extends Plugin {
             void this.openManagerWindow();
             return;
         }
+        this.openingDialog = true;
+        try {
+            await this.prepareLibrary(window.innerHeight * 0.8);
+        } finally {
+            this.openingDialog = false;
+        }
+        if (this.disposed || this.managerTab) return;
         if (this.managerDialog) {
             this.managerDialog.destroy();
         }
@@ -588,7 +652,7 @@ export default class SiYuanFontStudio extends Plugin {
                 this.managerDialog = undefined;
                 if (!this.managerTab) {
                     this.setFontDropTarget();
-                    this.fontLoader.releasePreviews(this.state);
+                    this.keepPreviewsWarm(false);
                 }
             },
         });
@@ -613,8 +677,16 @@ export default class SiYuanFontStudio extends Plugin {
 
     private mountManagerTab(custom: Custom): void {
         this.managerTab = custom;
+        this.tabReady = false;
         custom.element.innerHTML = `<div class="bfm-manager bfm-manager--window"></div>`;
         this.setFontDropTarget(custom.element as HTMLElement);
+        if (this.stateLoaded) void this.prepareManagerTab(custom);
+    }
+
+    private async prepareManagerTab(custom: Custom): Promise<void> {
+        await this.prepareLibrary(custom.element.clientHeight || window.innerHeight);
+        if (this.disposed || this.managerTab !== custom) return;
+        this.tabReady = true;
         this.renderManager();
     }
 
@@ -623,7 +695,7 @@ export default class SiYuanFontStudio extends Plugin {
         this.setFontDropTarget();
         this.disconnectFontPreviewObservers();
         this.managerTab = undefined;
-        if (!this.managerDialog) this.fontLoader.releasePreviews(this.state);
+        if (!this.managerDialog) this.keepPreviewsWarm(false);
     }
 
     private async openManagerWindow(): Promise<void> {
@@ -717,6 +789,7 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private renderManager(): void {
+        if (this.managerTab && !this.tabReady) return;
         const root = this.managerRoot();
         if (!root) return;
         this.disconnectFontPreviewObservers();
@@ -932,15 +1005,20 @@ export default class SiYuanFontStudio extends Plugin {
 
     private readonly headingDefaults = new Map<FontTarget, {size: number; weight: number}>();
 
-    private headingSize(target: FontTarget): number {
+    private headingSize(target: HeadingTarget): number {
         // Measure the current theme without changing document content or saving an override.
         const probe = document.createElement("div");
-        probe.className = "protyle-wysiwyg";
         probe.style.cssText = "position:fixed;left:-10000px;visibility:hidden;pointer-events:none;";
         const heading = document.createElement("div");
-        heading.className = target;
-        heading.dataset.type = "NodeHeading";
-        heading.dataset.subtype = target;
+        if (target === "documentTitle") {
+            probe.className = "protyle-title";
+            heading.className = "protyle-title__input";
+        } else {
+            probe.className = "protyle-wysiwyg";
+            heading.className = target;
+            heading.dataset.type = "NodeHeading";
+            heading.dataset.subtype = target;
+        }
         probe.appendChild(heading);
         document.body.appendChild(probe);
         try {
@@ -991,6 +1069,7 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private openPresetMenu(event: MouseEvent): void {
+        if (this.managerMode() === "dialog") this.keepPreviewsWarm(true);
         const menu = new Menu("sfs-preset-menu");
         menu.addItem({
             type: "readonly",
@@ -1359,7 +1438,14 @@ export default class SiYuanFontStudio extends Plugin {
         await testFace.load();
         await writeFontFile(font, file, this.app.appId);
         this.state.fonts.push(font);
+        await this.prepareImportedPreview(font, file);
         return true;
+    }
+
+    private async prepareImportedPreview(font: ImportedFont, file: File): Promise<void> {
+        if (this.disposed) return;
+        const group = groupImportedFonts(this.state.fonts).find(item => item.fonts.includes(font));
+        if (group) await this.previews.ensure(font, group.familyName, file);
     }
 
     private openPresetNameDialog(id?: string): void {
@@ -1646,28 +1732,11 @@ export default class SiYuanFontStudio extends Plugin {
     }
 
     private observeFontPreviews(menu: HTMLElement, options: HTMLElement): void {
-        const previews = options.querySelectorAll<HTMLElement>("[data-preview-font-id], [data-preview-family]");
-        if (!("IntersectionObserver" in window)) {
-            previews.forEach(element => this.applyFontPreview(element));
-            return;
-        }
-        let observer = this.fontPreviewObservers.get(menu);
-        if (!observer) observer = new IntersectionObserver((entries) => {
-            for (const entry of entries) {
-                const element = entry.target as HTMLElement;
-                if (!element.isConnected) continue;
-                if (!entry.isIntersecting) {
-                    element.style.removeProperty("font-family");
-                    element.style.removeProperty("font-weight");
-                    continue;
-                }
-                this.applyFontPreview(element);
-            }
-        }, {root: options, rootMargin: "60px 0px"});
-        previews.forEach((element) => {
-            observer.observe(element);
+        const observer = bindFontPreviews(options, id => this.previewStatus(id), async (id, text) => {
+            const font = this.state.fonts.find(item => item.id === id);
+            if (font) await this.ensurePreview(font, text);
         });
-        this.fontPreviewObservers.set(menu, observer);
+        if (observer) this.fontPreviewObservers.set(menu, observer);
     }
 
     private disconnectFontPreviewObservers(): void {
@@ -1700,9 +1769,7 @@ export default class SiYuanFontStudio extends Plugin {
     private libraryHtml(): string {
         if (!this.state.fonts.length) return `<div class="bfm-empty">${this.i18n.noFonts}</div>`;
         return this.importedGroups.map((group) => {
-            const preferredFont = preferredImportedFont(group.fonts);
-            const selectedId = this.selectedLibraryVariants.get(group.key);
-            const selectedFont = group.fonts.find((font) => font.id === selectedId) || preferredFont;
+            const selectedFont = libraryFace(group, this.selectedLibraryVariants);
             const status = this.fontLoader.statuses.get(selectedFont.id);
             const coverageTags = [
                 selectedFont.coverage?.chinese ? this.i18n.coverageChinese : "",
@@ -1730,19 +1797,6 @@ export default class SiYuanFontStudio extends Plugin {
   <button type="button" class="bfm-font__delete" data-delete="${escapeHtml(selectedFont.id)}" aria-label="${escapeHtml(this.i18n.delete)}" title="${escapeHtml(this.i18n.delete)}"><svg><use xlink:href="#iconTrashcan"></use></svg></button>
 </article>`;
         }).join("");
-    }
-
-    private applyFontPreview(element: HTMLElement): void {
-        if (element.dataset.previewFontId) {
-            const font = this.state.fonts.find(font => font.id === element.dataset.previewFontId);
-            if (!font) return;
-            void this.ensureFont(font);
-            element.style.fontFamily = `"${runtimeFamily(font.id)}", var(--b3-font-family)`;
-            if (element.dataset.previewWeight) element.style.fontWeight = element.dataset.previewWeight;
-        } else if (element.dataset.previewFamily) {
-            element.style.fontFamily = element.dataset.previewFamily!;
-            element.style.fontWeight = element.dataset.previewWeight || "400";
-        }
     }
 
     private settingsFor(target: FontTarget, secondary: boolean): TargetPane {
@@ -2020,6 +2074,7 @@ export default class SiYuanFontStudio extends Plugin {
                     await deleteFontFile(font, this.app.appId).catch(() => undefined);
                     throw error;
                 }
+                await this.prepareImportedPreview(font, file);
             } catch (error) {
                 failures.push(`${file.name}: ${error instanceof Error ? error.message : String(error)}`);
             }
@@ -2046,10 +2101,16 @@ export default class SiYuanFontStudio extends Plugin {
         const previous = this.state;
         this.state = removeFontsFromState(this.state, new Set(fonts.map(font => font.id)));
         // Invalidate in-flight loads before awaiting storage operations.
-        fonts.forEach((font) => this.fontLoader.remove(font.id));
+        fonts.forEach(font => {
+            this.fontLoader.remove(font.id);
+            this.previews.remove(font.id);
+        });
         try {
             await this.persist();
-            await Promise.all(fonts.map((font) => deleteFontFile(font, this.app.appId).catch((error) => console.warn(`[${this.name}] orphaned font file`, error))));
+            await Promise.all(fonts.map(async font => {
+                await deleteFontFile(font, this.app.appId).catch(error => console.warn(`[${this.name}] orphaned font file`, error));
+                await deleteFontFile(font, this.app.appId, true).catch(() => undefined);
+            }));
             this.applySettings();
             this.renderManager();
         } catch (error) {

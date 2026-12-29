@@ -7,7 +7,7 @@
 | Element | Font | Weight | Size |
 | --- | :---: | :---: | :---: |
 | Interface and editor | ✅ | ✅ | ✅ |
-| Headings (H1–H6) | ✅ | ✅ | ✅ |
+| Document title and headings (H1–H6) | ✅ | ✅ | ✅ |
 | Inline code and code blocks | ✅ | ✅ | ✅ |
 | Inline and block formulas | ✅ | ✅ | ✅ |
 | Mind maps | ✅ | ✅ | ✅ |
@@ -24,10 +24,12 @@
 
 ## Changelog
 
-- **v3.1.0**: Added drag-and-drop font import.
+- **v3.2.0**: Added independent font, weight, and size settings for the document title. Reduced flicker and memory use in font previews.
 
 <details>
 <summary>Earlier entries</summary>
+
+- **v3.1.0**: Added drag-and-drop font import.
 
 - **v3.0.0**: Added font weight controls.
 

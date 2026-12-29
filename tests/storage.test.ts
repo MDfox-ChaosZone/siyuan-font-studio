@@ -6,6 +6,19 @@ const font = {storageName: "Demo__safeid.woff2"};
 afterEach(() => vi.unstubAllGlobals());
 
 describe("font storage API", () => {
+    it("keeps preview reads, writes and cleanup separate from originals", async () => {
+        const request = vi.fn().mockResolvedValueOnce(new Response(new Uint8Array([1])))
+            .mockResolvedValueOnce(Response.json({code: 0})).mockResolvedValueOnce(Response.json({code: 0}));
+        vi.stubGlobal("fetch", request);
+        await readFontFile(font, true);
+        await writeFontFile(font, new File(["preview"], "demo.bin"), "app", true);
+        await deleteFontFile(font, "app", true);
+        const path = "/data/storage/petal/siyuan-font-studio/previews/Demo__safeid.woff2.bin";
+        expect(JSON.parse(request.mock.calls[0][1].body).path).toBe(path);
+        expect(request.mock.calls[1][1].body.get("path")).toBe(path);
+        expect(JSON.parse(request.mock.calls[2][1].body).path).toBe(path);
+    });
+
     it("writes fonts and directories without appId on the baseline API", async () => {
         const fetchMock = vi.fn().mockResolvedValue(new Response(JSON.stringify({code: 0}), {headers: {"content-type": "application/json"}}));
         vi.stubGlobal("fetch", fetchMock);

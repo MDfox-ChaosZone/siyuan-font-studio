@@ -18,6 +18,8 @@ module.exports = (_env, argv) => {
             {from: "README*.md", to: "dist/"},
             {from: "assets/donate", to: "dist/assets/donate"},
             {from: "plugin.json", to: "dist/"},
+            {from: "node_modules/harfbuzzjs/LICENSE", to: "dist/licenses/harfbuzzjs.txt"},
+            {from: "node_modules/woff2-encoder/LICENSE", to: "dist/licenses/woff2-encoder.txt"},
             {from: "src/i18n", to: "dist/i18n"}
         ]}));
         plugins.push(new ZipPlugin({
@@ -33,11 +35,15 @@ module.exports = (_env, argv) => {
         mode: argv.mode || "development",
         watch: !production,
         devtool: production ? false : "eval-source-map",
-        entry: {[production ? "dist/index" : "index"]: "./src/index.ts"},
-        output: {filename: "[name].js", path: __dirname, library: {type: "commonjs2"}},
-        externals: {siyuan: "siyuan"},
+        entry: {
+            [production ? "dist/index" : "index"]: {import: "./src/index.ts", library: {type: "commonjs2"}},
+            [production ? "dist/preview-worker" : "preview-worker"]: "./src/preview-worker.ts",
+        },
+        output: {filename: "[name].js", path: __dirname},
+        externals: {siyuan: "commonjs siyuan"},
         resolve: {extensions: [".ts", ".scss", ".js", ".json"]},
         module: {rules: [
+            {test: /harfbuzz-subset\.wasm$/, type: "asset/bytes"},
             {test: /\.ts$/, include: path.resolve(__dirname, "src"), use: {loader: "esbuild-loader", options: {target: "es2022"}}},
             {test: /\.scss$/, include: path.resolve(__dirname, "src"), use: [MiniCssExtractPlugin.loader, "css-loader", "sass-loader"]}
         ]},

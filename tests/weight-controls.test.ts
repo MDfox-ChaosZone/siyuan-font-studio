@@ -2,7 +2,7 @@ import {describe, expect, it} from "vitest";
 import {effectiveWeight, resolveWeight, supportsAssignedWeight} from "../src/weight-controls";
 
 describe("assigned font weight controls", () => {
-    it.each(["ui", "content", "mono", "math", "graph", "mermaid", "mindmap", "h1", "h2", "h3", "h4", "h5", "h6"] as const)(
+    it.each(["ui", "content", "mono", "math", "graph", "mermaid", "mindmap", "documentTitle", "h1", "h2", "h3", "h4", "h5", "h6"] as const)(
         "allows weight selection for the %s target",
         (target) => {
             expect(supportsAssignedWeight(target)).toBe(true);
